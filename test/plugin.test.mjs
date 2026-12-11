@@ -174,7 +174,30 @@ test("n_predict 有正数时用引擎的值，-1 才回落到 option", async () 
   try {
     const models = await plugin({ baseUrl: engine.base, outputTokens: 999 }).provider.models({ id: "basalt" }, {})
     assert.equal(models[CHAT].limit.output, 4096)
+    // v10 起 context 的优先级是「清单字段 > /props」（engine/index.mjs 的 SOURCE_ORDER）：
+    // 清单里 meta.n_ctx=262144 时以它为准。/props 的 n_ctx 只在清单没报时上场（见 engine.test.mjs 的逐级用例）。
+    assert.equal(models[CHAT].limit.context, 262144)
+  } finally {
+    await engine.close()
+  }
+})
+
+test("清单没报上下文时，/props 的 n_ctx 顶上（优先级第二级）", async () => {
+  const engine = await fakeEngine({
+    ...realRoutes(),
+    "/v1/models": { body: { ...fixture("models"), data: [{ ...fixture("models").data[0], meta: undefined }] } },
+    "/props": {
+      body: {
+        ...fixture("props"),
+        default_generation_settings: { n_ctx: 8192, params: { n_predict: 4096 } },
+      },
+    },
+  })
+  try {
+    const models = await plugin({ baseUrl: engine.base, outputTokens: 999 }).provider.models({ id: "basalt" }, {})
     assert.equal(models[CHAT].limit.context, 8192)
+    assert.equal(models[CHAT].limit.output, 4096)
+    assert.equal(models[CHAT]._provenance.context, "llamacpp-props")
   } finally {
     await engine.close()
   }
@@ -1390,4 +1413,104 @@ test("usage：对着真实 /metrics 全文（含 hardware 与 experts_map）解�
   // 一个数字都不硬编码：改引擎报的值，窗口跟着变
   const swapped = { ...metrics, engine: { ...metrics.engine, expert_slots: 9760 } }
   assert.equal(expertWindow(swapped, status).display.startsWith("9,760 / 10,240"), true)
+})
+
+// ————————————————————————————————————————————————————————————————
+// v10：provenance（每个数字哪来的）+ reasoning 只跟引擎
+// ————————————————————————————————————————————————————————————————
+
+test("provenance 日志：context=…(来源 …) output=…(默认) quant=…(来源 …)", async () => {
+  const lines = []
+  const original = console.log
+  console.log = (...args) => lines.push(args.join(" "))
+  const engine = await fakeEngine(realRoutes())
+  try {
+    const models = await plugin({ baseUrl: engine.base }).provider.models({ id: "basalt" }, {})
+    const line = lines.find((entry) => entry.includes(`${MODEL} context=`))
+    assert.ok(line, `要有一行 provenance 日志：${JSON.stringify(lines.filter((l) => l.includes(MODEL)))}`)
+    // 真实 fixtures：上下文来自清单 meta.n_ctx，输出是默认值（n_predict=-1），量化来自 /metrics
+    assert.match(line, /context=262144\(来源 \/v1\/models\)/)
+    assert.match(line, /output=16384\(默认\)/)
+    assert.match(line, /quant=NVFP4\(来源 \/metrics\)/)
+    // 模型条目自己也带 _provenance（下划线开头，magpie 当噪声忽略，测试与日志能读）
+    assert.equal(models[CHAT]._provenance.context, "openai-models")
+    assert.equal(models[CHAT]._provenance.output, "default")
+    assert.equal(models[CHAT]._provenance.quant, "basalt-metrics")
+    assert.equal(models[CHAT].limit.context, 262144)
+    assert.equal(models[CHAT].limit.output, 16384)
+  } finally {
+    console.log = original
+    await engine.close()
+  }
+})
+
+test("引擎没声明 reasoning_effort → 无 variants、reasoning=false，并写一条日志", async () => {
+  const lines = []
+  const original = console.log
+  console.log = (...args) => lines.push(args.join(" "))
+  const engine = await fakeEngine({
+    ...realRoutes(),
+    "/props": { status: 404, body: { error: "not found" } },
+  })
+  try {
+    const models = await plugin({ baseUrl: engine.base, seats: ALL_SEATS }).provider.models({ id: "basalt" }, {})
+    for (const seat of ["chat", "messages", "responses"]) {
+      const model = models[keyOf(MODEL, seat)]
+      assert.equal(model.reasoning, false, `${seat}`)
+      assert.deepEqual(model.variants, {}, `${seat}：引擎没声明就不给档位`)
+      assert.equal(model.capabilities.reasoning, false)
+    }
+    assert.equal(lines.filter((line) => line.includes("引擎未声明 reasoning_effort")).length, 1, "日志要说清为什么没有档位")
+  } finally {
+    console.log = original
+    await engine.close()
+  }
+})
+
+test("引擎声明不支持 reasoning → reasoning=false 且没有 variants（档位不写死五档）", async () => {
+  const engine = await fakeEngine({
+    ...realRoutes(),
+    "/props": {
+      body: {
+        ...fixture("props"),
+        chat_template_caps: { ...fixture("props").chat_template_caps, supports_reasoning_effort: false },
+      },
+    },
+  })
+  try {
+    const models = await plugin({ baseUrl: engine.base }).provider.models({ id: "basalt" }, {})
+    assert.equal(models[CHAT].reasoning, false)
+    assert.deepEqual(models[CHAT].variants, {})
+    assert.equal(models[CHAT]._provenance.reasoning, "llamacpp-props")
+  } finally {
+    await engine.close()
+  }
+})
+
+test("no-list：/v1/models 404 但 /health 200 时，用缓存清单 + 新事实出模型，不再整个消失", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "basalt-nolist-"))
+  const routes = realRoutes()
+  const engine = await fakeEngine(routes)
+  try {
+    // 先正常探一次，把模型写进缓存（同一个地址）
+    const warm = await plugin({ baseUrl: engine.base }, { directory }).provider.models({ id: "basalt" }, {})
+    assert.deepEqual(Object.keys(warm), [CHAT])
+
+    // 引擎被换成一个「只挂 /health」的版本：清单口全 404，能力口也只剩健康检查
+    routes["/v1/models"] = { status: 404, body: {} }
+    delete routes["/props"]
+    delete routes["/v1/status"]
+    delete routes["/metrics"]
+    delete routes["/health"]
+    routes["/health"] = { body: fixture("health") }
+
+    // 新的插件实例（同一个缓存目录、同一个地址）：真探走 no-list，模型来自缓存 + 新事实
+    const models = await plugin({ baseUrl: engine.base }, { directory }).provider.models({ id: "basalt" }, {})
+    assert.deepEqual(Object.keys(models), [CHAT], "清单口挂了，模型也不能消失")
+    assert.equal(models[CHAT].limit.context, 262144, "上下文用这次新探到的 /health")
+    assert.equal(models[CHAT]._provenance.context, "llamacpp-health")
+    assert.equal(models[CHAT].limit.output, 16384)
+  } finally {
+    await engine.close()
+  }
 })
