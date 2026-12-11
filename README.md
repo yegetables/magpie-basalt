@@ -17,36 +17,69 @@
 
 ```sh
 magpie plugin add github:yegetables/magpie-basalt     # 或本地目录：magpie plugin add ./
-magpie plugin options magpie-basalt '{"baseUrl":"http://192.168.6.21:8081"}'
-magpie plugin login basalt                            # 免密钥引擎也要登录一次
+magpie plugin login basalt                            # 会依次问「引擎地址」和「API Key（可留空）」
 ```
 
-`plugin login` 之后供应商才会出现在 `magpie providers` 里（magpie 的行为）。
-magpie 要求登录必须给一个 key，所以 CLI 下随便敲个占位（例如 `local-no-key`）就行——
-插件只认 `options.apiKey`，没有配 key 时会把 magpie 回填进请求头的 `Authorization` / `x-api-key` 全部剥掉，
-引擎收到的就是干净的请求。需要密钥的引擎把 key 写进 `options.apiKey`。
+登录时会**先真探一次**你填的地址（`GET /v1/models`，不通再试 `/health`）：探不通就登录失败并说明原因，
+不会让你签一台死引擎。这不是必须的——不登录也能列出模型（地址取 `options.baseUrl`）；要发请求时仍需在
+magpie 里登录一次，因为 magpie 的路由只走已登录的账号。
 
-GUI 里也可以：设置 › Plugins › 本地模型 › 填 baseUrl（写进 plugins.json 的 options）。
+### 登录时怎么填地址
+
+`auth.methods` 用 magpie 的 `prompts` + `keyless`：
+
+```js
+{ type: "api", label: "本地引擎", keyless: true,
+  prompts: [
+    { type: "text", key: "baseUrl", message: "引擎地址", placeholder: "http://192.168.6.21:8081" },
+    { type: "text", key: "apiKey",  message: "API Key（留空表示免密钥）", placeholder: "可留空" },
+  ],
+  async authorize(inputs) { /* 先探一次；通过则 { type:"success", key, metadata:{ baseUrl } } */ } }
+```
+
+几个关键点（都是 magpie 文档写明的行为）：
+
+- `prompts` 在 `authorize` **之前**依次提问，答案是 `metadata` 的键；但**明文答案不会自动进 metadata**，
+  所以插件在 `authorize` 里显式返回 `metadata: { baseUrl }`。
+- `keyless: true` 只对**带 `authorize` 的 API 方法**有效，它让 GUI/CLI **跳过单独的 key 输入框**。
+  纯 text 的 prompt 不会被标成 `keyAsked`，所以「免密钥」这件事只能靠 `keyless` 表达，不能靠 prompt 收 key。
+- API Key 填了就是账号的 key（`authorize` 的 `key`），留空就是 `""`。
+
+引擎地址与 key 的取值顺序：
+
+| 用处 | 顺序 |
+|---|---|
+| 引擎地址 | 登录时填的 `metadata.baseUrl` → `options.baseUrl` → `http://127.0.0.1:8081` |
+| API Key | `options.apiKey`（写死的优先）→ 登录时填的 key → 空（**不发任何认证头**） |
+
+`loader`、`models`、`usage` 三个钩子都按这张表取值，所以「登录时填地址」和「options 里写地址」是等效的，
+前者只是省事。
+
+GUI 里也可以：设置 › Plugins › 本地模型 › 点「登录」，按提示填地址与 key。
 
 ## options
 
 ```jsonc
 {
-  "baseUrl": "http://127.0.0.1:8080", // 必填；带不带 /v1 都行（内部归一化，不会拼成 /v1/v1）
-  "apiKey": "",                       // 空 = 不发 Authorization（magpie 回填的占位头也会被剥掉）
+  "baseUrl": "http://127.0.0.1:8081", // 登录时没填地址时的兜底；带不带 /v1 都行（内部归一化，不会拼成 /v1/v1）
+  "apiKey": "",                       // 空 = 不发 Authorization（登录里填的 key 只在这一项为空时才用）
   "outputTokens": 16384,              // 引擎 n_predict = -1（不限）时用它
   "contextTokens": 262144,            // 引擎一个口都不报上下文时的保守值
   "protocol": "chat",                 // chat | responses | messages：这个模型用哪一种协议（决定 npm 与路径）
   "alsoExpose": [],                   // 额外同时暴露的协议，例如 ["responses"]；空 = 只暴露主协议
   "seats": { "chat": true, "messages": false, "responses": false }, // 已弃用，映射到 protocol / alsoExpose
   "reasoningLevels": ["none", "low", "medium", "high", "max"],
-  "refreshSeconds": 60,               // 模型清单缓存时长；0 = 每次列模型都问引擎
+  "tag": true,                        // 模型条目上的 tag（<quant> · <ctxK>）：false = 完全不输出
   "modelFilter": "",                  // 逗号分隔的子串白名单，空 = 全部
   "exclude": [],                      // 按 id 子串排除的黑名单，空 = 不排除
   "maxConcurrency": 0,                // 0 = 自动（用引擎报的槽位）；正数 = 钉死
   "nameStyle": "engine"               // engine = 显示名就是引擎 alias；seat = <alias> · Chat（本地 NVFP4）
 }
 ```
+
+**没有 `refreshSeconds` 之类的刷新选项**：插件不自动刷新。`provider.models` 每次被调用就真探一次引擎，
+用户点「获取模型」就是一次真探；同一轮列模型里的重复调用会合并成一次探测（见[什么时候问引擎](#什么时候问引擎)）。
+`tag` 只影响显示，见[模型的 tag](#模型的-tagtag-从哪来)。
 
 改完 options 会重载插件宿主，不用重启 magpie 容器。
 
@@ -195,6 +228,73 @@ Basalt 的 alias（basalt_*.json 里的 models[0].alias，由 Studio 预设写�
 
 非法值（拼错、非字符串）一律回落 `"engine"`。发给引擎的 `model` 字段永远是 `<modelId>`，两种风格都一样。
 
+## 模型的 tag（`tag`）从哪来
+
+`tag` 是 magpie 模型条目上的一个短标签字段（`models` 钩子或 provider 的 config 里，和 `free` / `rate` 一样）。
+宿主对它很挑：**只收字符串**，把连续空白折成一个空格、去掉控制与格式字符（双向覆盖、零宽空格）、去掉首尾空白，
+再**按码点保留前 16 个字符**（`TAG_CHARS`）；别的类型一律没有 tag。
+
+本插件给每个模型条目填的都是**引擎真实值**拼出来的两段：
+
+```js
+tag = `${quant} · ${ctxK}`      // 例：NVFP4 · 256K
+```
+
+| 段 | 来源 | 拿不到时 |
+|---|---|---|
+| `quant` | `/metrics` 的 `engine.quant`（已有探测） | 整段省略，只留上下文 |
+| `ctxK` | `limit.context`（`n_ctx`）除以 1024 再四舍五入：`262144 → 256K`、`524288 → 512K`、`200000 → 195K` | 两个都拿不到就不输出 `tag` |
+
+- **名字（`name`）不动**：仍然是引擎 alias（`qwen4-35b-a3b`）。量化、上下文只进 `tag`，不污染名字。
+- 总长超过 16 字符时插件自己按码点截断，不把截断的活留给宿主（例如
+  `NVFP4-ABLITERATED-EXTRA · 256K` → `NVFP4-ABLITERATE`）。
+- `options.tag: false` 时**完全不输出这个字段**（`"tag" in model === false`），不是输出空串。
+
+> 注：`n_ctx = 262144` 换算成 K 是 **256K**（262144 / 1024 = 256），不是 262K——按工单给的换算规则
+> （`Math.round(n / 1024) + "K"`）算出来的就是这个值；`524288 → 512K` 同样符合该规则。
+
+## 用量卡：两个窗口
+
+`auth.usage` 现读引擎，只给两个窗口（多一个都不给）：
+
+| 窗口 | `used` | `display` | 数字来源 |
+|---|---|---|---|
+| **显存** | `mem_used / mem_total × 100` | `14.9 / 15.9 GiB` | `/metrics` `hardware.gpus[0].mem_used` / `mem_total`（字节 / 2³⁰）；拿不到再退 `/v1/status` `machine.gpu.used_mib` / `total_mib`（MiB） |
+| **专家驻留** | `expert_slots / expert_total × 100` | `5,682 / 10,240 · 命中 95.7%` | `/metrics` `engine.expert_slots` / `engine.expert_total`；命中率取 `/v1/status` `last_timings` 的 `cache_n /(cache_n + prompt_n)`，没有就退 `/metrics` 最后一条请求的 `hit_rate` |
+
+- `used` 是百分比（超支可 > 100），`amount` / `limit` / `unit` 是自己的计数（GiB / 个）。
+- **命中率只写在 `display` 里**，不单开窗口：命中率高是好事，做成 meter 会读成「快满了」。
+- 某个窗口的数字取不到就**整个窗口不返回**（不编数字）；两个口都不可达时返回
+  `{ error: "引擎不可达" }`，让卡片显示一句话，**不会把 Gaia 卡崩**。
+- 没登录（没有 account）时宿主本来就不会调这个钩子，行为和以前一样。
+
+实测（`node scripts/live.mjs http://192.168.6.21:8081`，Basalt 0.7.2 / RTX 5060 Ti 16GB）：
+
+```json
+{ "plan": "本地引擎",
+  "windows": [
+    { "name": "显存", "used": 93.7, "display": "14.9 / 15.9 GiB", "amount": 14.9, "limit": 15.9, "unit": "GiB" },
+    { "name": "专家驻留", "used": 55.5, "display": "5,682 / 10,240 · 命中 95.7%", "amount": 5682, "limit": 10240, "unit": "个" } ] }
+```
+
+## 什么时候问引擎
+
+**不自动刷新**，也没有 TTL：
+
+| 事件 | 行为 |
+|---|---|
+| 任何人调 `provider.models`（`/v1/models` 列表、供应商编辑器打开、`magpie provider models`） | **真探一次**引擎（`/v1/models` → `/props` + `/v1/status` + `/health` + `/metrics`） |
+| 同一轮里的并发/连续调用（多协议多个条目、编辑器刚打开又被 CLI 问一次） | 共享同一次结果：in-flight 合并 + **1 秒合并窗** |
+| 用户点「获取模型」/ 宿主传 `refresh: true` | 跳过合并窗，立刻真探一次——**这就是手动刷新** |
+| options 改了（切协议、关 tag） | magpie 宿主自己重新列模型（文档：*a change reaches the plugin without a restart*），插件不用主动做什么 |
+| 真探失败 | 回落到**上一次成功的磁盘缓存**（`.magpie-basalt-last-good.json`，放在 magpie 配置目录，文档允许插件放文件的地方），并记一条日志 |
+
+时间预算是硬的：**单口 1.5 秒、整套探测 3 秒**，到点就 abort。引擎不在线时「获取模型」最多等 3 秒，
+不会把 magpie 界面卡住。
+
+插件里**没有定时器**，也不碰 `ctx` 上任何方法——文档里的 `ctx` 成员只有
+`mtag` / `getAuth` / `caller` / `config` / `broke`，本插件一个都不需要（更没有未文档的 `ctx.refresh`）。
+
 ## 元数据怎么来的
 
 | 字段 | 取值顺序 |
@@ -203,6 +303,7 @@ Basalt 的 alias（basalt_*.json 里的 models[0].alias，由 Studio 预设写�
 | `limit.output` | `/props` `params.n_predict`（`-1` = 不限，用 `options.outputTokens`） |
 | 并发上限 | `/v1/status` `concurrency.serving` → `/metrics` `engine.batch_slots` → `/props` `total_slots` → `options.maxConcurrency` → `1` |
 | 显示名 | `/v1/models` 的 `id`（= 引擎 alias）原样；`options.nameStyle` 只管要不要拼座位/量化 |
+| `tag` | `<quant> · <ctxK>`：`/metrics` `engine.quant` + 上下文换算（`262144 → 256K`），按码点截到 16 字符；`options.tag: false` 时不输出 |
 | `image` | `/props` `modalities.vision` → `/health` `images` → `/v1/models` `architecture.input_modalities` |
 | `video` | 只有 `/props` `modalities.video === true` 才加，其它口没有这项 |
 | `tool_call` | `/props` `chat_template_caps.supports_tool_calls`（拿不到按 true） |
@@ -232,7 +333,7 @@ magpie 的模型条目只有 `limit` / `modalities` / `reasoning` / `tool_call` 
 | `logit_bias` | `/metrics` `engine.logit_bias`（= 词表大小，报得出来就说明引擎收 `logit_bias`） | 写进日志；不映射字段 |
 | `spec` / `mtp_max` | `/metrics` `engine.spec`、`engine.mtp_max` | 投机解码窗口，写进日志 |
 | `elastic_kv_ceiling` | `/metrics` `engine.elastic_kv_ceiling` | 写进日志（与 `context.native` 区分：这是 KV 的弹性上限） |
-| `quant` / `kv` | `/metrics` `engine.quant`、`engine.kv` | 写进日志与上表；默认不进显示名（`nameStyle: "seat"` 时才进括号） |
+| `quant` / `kv` | `/metrics` `engine.quant`、`engine.kv` | `quant` 进模型的 `tag`（`<quant> · <ctxK>`）；`kv` 只写日志。两者都不进显示名（`nameStyle: "seat"` 时才另拼括号） |
 | `api_key: false` | `/health` `api_key` | 不声明；插件对免密钥引擎本来就不发认证头 |
 | `engine.batch_slots` | `/metrics` `engine.batch_slots` | 并发的第二兜底（见上表） |
 
@@ -270,20 +371,21 @@ magpie 的模型条目只有 `limit` / `modalities` / `reasoning` / `tool_call` 
 
 不崩、不抛到 UI，按顺序降级并把原因写进日志（`magpie plugin list` / 容器日志里的 `[basalt]`）：
 
-1. `refreshSeconds` 内的缓存；
-2. 上一次成功落盘的清单（`.magpie-basalt-last-good.json`，在 magpie 配置目录）；
-3. 都没有 → 返回空模型表，日志写明原因（`baseUrl` 为空、连不上、401/403 需要 key、引擎没列模型）。
+1. 真探失败时用上一次成功落盘的清单（`.magpie-basalt-last-good.json`，在 magpie 配置目录；只在失败时出场，平时不读）；
+2. 没有缓存 → 返回空模型表，日志写明原因（`baseUrl` 为空、连不上、401/403 需要 key、引擎没列模型）。
+   宿主会保留它上一次的模型列表（`fellBack`），界面上不会突然清空。
 
 请求路径上，`fetch` 失败会补一次 `/health`，把「连不上」和「在线但这次失败」区分成 503 / 502 并给出可读的 JSON 错误。
 
 ## 自测
 
 ```sh
-node --test test/          # 离线单测：fixtures 是真实 Basalt 响应（含 /metrics）
-node scripts/live.mjs http://192.168.6.21:8081                        # 直接对真引擎跑一遍钩子（默认 chat）
+node --test test/          # 离线单测：fixtures 是真实 Basalt 响应（含 /metrics 与 hardware 显存）
+node scripts/live.mjs http://192.168.6.21:8081                        # 直接对真引擎跑一遍钩子（默认 chat），打印 tag 与用量卡
 node scripts/live.mjs http://192.168.6.21:8081 --protocol responses   # 换成 Responses 协议
 node scripts/live.mjs http://192.168.6.21:8081 --protocol chat --also messages,responses  # 三个协议一起出
-scripts/verify-sandbox.sh  # 在隔离沙箱里装一遍 + 过验收（不碰生产 magpie）
+node scripts/live.mjs http://192.168.6.21:8081 --no-tag               # 关掉 tag（等价 options.tag = false）
+node scripts/fake-engine.mjs 8099                                     # 本地假引擎：没有 GPU 也能验证钩子
 ```
 
 `scripts/fake-engine.mjs` 也可以单独跑：`FAKE_ENGINE_LOG_BODY=/tmp/bodies.jsonl node scripts/fake-engine.mjs 8099`

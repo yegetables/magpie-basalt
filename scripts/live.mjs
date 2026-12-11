@@ -5,7 +5,7 @@
 //   node scripts/live.mjs http://192.168.6.21:8081 --protocol responses
 //   node scripts/live.mjs http://192.168.6.21:8081 --protocol chat --also messages,responses
 //
-// 不经过 magpie，用来确认探测与字段拼装；需要 magpie 侧的行为时用 scripts/sandbox.sh。
+// 不经过 magpie，用来确认探测与字段拼装（含 tag 与用量卡两个窗口）。
 
 import { createBasaltPlugin } from "../lib/plugin.mjs"
 
@@ -27,13 +27,14 @@ for (let i = 0; i < argv.length; i += 1) {
   }
 }
 
-const baseUrl = positional[0] || process.env.BASALT_BASE || "http://127.0.0.1:8080"
-const options = { baseUrl, refreshSeconds: 0 }
+const baseUrl = positional[0] || process.env.BASALT_BASE || "http://127.0.0.1:8081"
+const options = { baseUrl }
 const list = (text) => String(text).split(",").map((item) => item.trim()).filter(Boolean)
 if (typeof flags.filter === "string") options.modelFilter = flags.filter
 if (typeof flags.protocol === "string") options.protocol = flags.protocol
 if (typeof flags.also === "string") options.alsoExpose = list(flags.also)
 if (typeof flags.exclude === "string") options.exclude = list(flags.exclude)
+if (flags["no-tag"] === true) options.tag = false
 
 const hooks = await createBasaltPlugin(
   { directory: process.env.BASALT_CACHE_DIR || "", magpie: { option: () => undefined } },
@@ -43,9 +44,16 @@ const hooks = await createBasaltPlugin(
 const cfg = {}
 await hooks.config(cfg)
 console.log(
-  `options: protocol=${options.protocol ?? "(默认 chat)"} alsoExpose=${JSON.stringify(options.alsoExpose ?? [])}`,
+  `options: protocol=${options.protocol ?? "(默认 chat)"} alsoExpose=${JSON.stringify(options.alsoExpose ?? [])} tag=${options.tag ?? true}`,
 )
 console.log("config.provider.basalt =", JSON.stringify(cfg.provider.basalt, null, 2))
+
+const method = hooks.auth.methods[0]
+console.log(
+  `\n登录方法：type=${method.type} keyless=${method.keyless === true} prompts=${method.prompts.map((p) => `${p.type}:${p.key}`).join(",")}`,
+)
+const authorized = await method.authorize({ baseUrl, apiKey: options.apiKey ?? "" })
+console.log("authorize =", JSON.stringify(authorized))
 
 const models = await hooks.provider.models({ id: "basalt" }, {})
 console.log(`\nmodels (${Object.keys(models).length}):`)
@@ -54,6 +62,7 @@ for (const [key, model] of Object.entries(models)) {
     [
       `  ${key}`,
       `name=${model.name}`,
+      `tag=${model.tag ?? "(无)"}`,
       `apiId=${model.api.id}`,
       `npm=${model.api.npm}`,
       `url=${model.api.url}`,
@@ -69,8 +78,11 @@ for (const [key, model] of Object.entries(models)) {
   )
 }
 
-const auth = await hooks.auth.loader(async () => ({ type: "api", key: "" }))
+const auth = await hooks.auth.loader(async () => authorized)
 console.log("\nauth.loader =", JSON.stringify({ baseURL: auth.baseURL, apiKey: auth.apiKey ?? null }))
+
+const usage = await hooks.auth.usage(async () => authorized)
+console.log("\nusage =", JSON.stringify(usage, null, 2))
 
 if (process.env.BASALT_JSON === "1") {
   console.log(JSON.stringify(models, null, 2))

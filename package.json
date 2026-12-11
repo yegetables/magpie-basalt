@@ -1,7 +1,7 @@
 {
   "name": "magpie-basalt",
-  "version": "0.3.0",
-  "description": "任意本地推理引擎（llama.cpp / Basalt 兼容口）的 Magpie 插件：自动发现模型与能力，把模型注册成供应商 basalt（默认只开 chat 座位，一个模型一个条目）",
+  "version": "0.4.0",
+  "description": "任意本地推理引擎（llama.cpp / Basalt 兼容口）的 Magpie 插件：自动发现模型与能力，把模型注册成供应商 basalt（默认只开 chat 座位，一个模型一个条目，带引擎 tag 与用量卡）",
   "type": "module",
   "main": "./index.mjs",
   "exports": {
@@ -47,7 +47,7 @@
     "icon": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='1' y='1' width='30' height='30' rx='8' fill='%230f172a'/%3E%3Cpath d='M8 22.5 16 8l8 14.5' stroke='%2338bdf8' stroke-width='2.2' fill='none' stroke-linejoin='round'/%3E%3Cpath d='M11.5 18.5h9' stroke='%2322d3ee' stroke-width='2.2' stroke-linecap='round'/%3E%3Ccircle cx='16' cy='8' r='2.2' fill='%2334d399'/%3E%3C/svg%3E",
     "maxConcurrency": 1,
     "options": {
-      "baseUrl": "http://127.0.0.1:8080",
+      "baseUrl": "http://127.0.0.1:8081",
       "apiKey": "",
       "outputTokens": 16384,
       "contextTokens": 262144,
@@ -65,7 +65,7 @@
         "high",
         "max"
       ],
-      "refreshSeconds": 60,
+      "tag": true,
       "modelFilter": "",
       "exclude": [],
       "maxConcurrency": 0

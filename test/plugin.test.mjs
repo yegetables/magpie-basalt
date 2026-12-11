@@ -12,6 +12,8 @@ import { join } from "node:path"
 import { test } from "node:test"
 
 import { createBasaltPlugin } from "../lib/plugin.mjs"
+import { contextK, modelTag } from "../lib/models.mjs"
+import { expertWindow, readUsage, vramWindow } from "../lib/usage.mjs"
 import { DEFAULTS, SWITCH_KEYS, normalizeBase, resolveOptions } from "../lib/options.mjs"
 import { fetchJson } from "../lib/probe.mjs"
 
@@ -59,7 +61,7 @@ function plugin(options, { directory, client } = {}) {
   const dir = directory ?? mkdtempSync(join(tmpdir(), "basalt-cfg-"))
   return createBasaltPlugin(
     { directory: dir, client, magpie: { option: () => undefined } },
-    { refreshSeconds: 0, ...options },
+    { ...options },
   )
 }
 
@@ -213,17 +215,19 @@ test("五个口都 404 时仍按 /v1/models 的 architecture 出模型", async (
   }
 })
 
-test("baseUrl 为空：config 用默认地址，models() 返回空对象且不抛", async () => {
+test("baseUrl 为空：config 用默认地址（127.0.0.1:8081），models() 不抛", async () => {
   const hooks = plugin({ baseUrl: "" })
   const cfg = {}
   await hooks.config(cfg)
-  assert.equal(cfg.provider.basalt.api, "http://127.0.0.1:8080/v1")
+  assert.equal(cfg.provider.basalt.api, "http://127.0.0.1:8081/v1")
   assert.deepEqual(cfg.provider.basalt.models, {})
-  assert.deepEqual(await hooks.provider.models({ id: "basalt" }, {}), {})
+  // 登录时没填、options 也没配 → 探测默认地址；探不到就是空表，绝不抛。
+  const models = await hooks.provider.models({ id: "basalt" }, {})
+  assert.equal(typeof models, "object")
 })
 
 test("连不上且没有缓存：返回 {}，不抛到 UI", async () => {
-  const hooks = plugin({ baseUrl: "http://127.0.0.1:9", refreshSeconds: 0 })
+  const hooks = plugin({ baseUrl: "http://127.0.0.1:9" })
   assert.deepEqual(await hooks.provider.models({ id: "basalt" }, {}), {})
 })
 
@@ -260,7 +264,7 @@ test("HTTP 401：判定需要 API key，仍返回缓存", async () => {
   try {
     const hooks = createBasaltPlugin(
       { directory, magpie: { option: () => undefined } },
-      { baseUrl: guarded.base, refreshSeconds: 0 },
+      { baseUrl: guarded.base },
     )
     const models = await hooks.provider.models({ id: "basalt" }, {})
     assert.equal(Object.keys(models).length, 0, "地址变了，缓存不串门")
@@ -397,28 +401,45 @@ test("modelFilter 是逗号分隔的子串白名单", async () => {
   }
 })
 
-test("loader：key 只认 options.apiKey，登录里的 key 不参与", async () => {
+test("loader：metadata.baseUrl > options.baseUrl > 默认地址", async () => {
   const engine = await fakeEngine(realRoutes())
+  const other = await fakeEngine(realRoutes())
   try {
     const noKey = await plugin({ baseUrl: engine.base }).auth.loader(async () => ({ type: "api", key: "" }))
     assert.equal(noKey.apiKey, undefined)
-    assert.equal(noKey.baseURL, `${engine.base}/v1`)
+    assert.equal(noKey.baseURL, `${engine.base}/v1`, "没登录时用 options.baseUrl")
 
     const emptyAuth = await plugin({ baseUrl: engine.base }).auth.loader(async () => undefined)
     assert.equal(emptyAuth.apiKey, undefined)
+
+    const signedIn = await plugin({ baseUrl: engine.base }).auth.loader(async () => ({
+      type: "api",
+      key: "",
+      metadata: { baseUrl: other.base },
+    }))
+    assert.equal(signedIn.baseURL, `${other.base}/v1`, "登录时填的地址优先")
+
+    const fallback = await plugin({ baseUrl: "" }).auth.loader(async () => undefined)
+    assert.equal(fallback.baseURL, "http://127.0.0.1:8081/v1", "两层都没有才用默认地址")
+
+    const thrown = await plugin({ baseUrl: engine.base }).auth.loader(async () => {
+      throw new Error("not signed in")
+    })
+    assert.equal(thrown.baseURL, `${engine.base}/v1`, "getAuth 抛错也不该影响 options 兜底")
 
     const fromOption = await plugin({ baseUrl: engine.base, apiKey: "sk-from-options" }).auth.loader(
       async () => undefined,
     )
     assert.equal(fromOption.apiKey, "sk-from-options")
 
-    // 登录框里填的东西（包括占位值）不会变成请求里的 key。
-    const placeholder = await plugin({ baseUrl: engine.base }).auth.loader(
-      async () => ({ type: "api", key: "local-no-key" }),
+    // options.apiKey 为空时，登录时填的 key 就是真 key
+    const loginKey = await plugin({ baseUrl: engine.base }).auth.loader(
+      async () => ({ type: "api", key: "sk-from-login" }),
     )
-    assert.equal(placeholder.apiKey, undefined)
+    assert.equal(loginKey.apiKey, "sk-from-login")
   } finally {
     await engine.close()
+    await other.close()
   }
 })
 
@@ -431,10 +452,10 @@ test("免密钥时 loader.fetch 剥掉 magpie 回填的 Authorization / x-api-ke
     },
   })
   try {
-    // 模拟 magpie 把登录占位 key 回填进请求头
+    // 免密钥（登录里没填 key）：magpie 若回填了认证头，loader.fetch 必须剥掉
     const hooks = plugin({ baseUrl: engine.base })
-    const auth = await hooks.auth.loader(async () => ({ type: "api", key: "local-no-key" }))
-    const headers = { authorization: "Bearer local-no-key", "x-api-key": "local-no-key", "content-type": "application/json" }
+    const auth = await hooks.auth.loader(async () => ({ type: "api", key: "" }))
+    const headers = { authorization: "Bearer nobody", "x-api-key": "nobody", "content-type": "application/json" }
     const response = await auth.fetch(`${auth.baseURL}/chat/completions`, { method: "POST", headers })
     assert.equal(response.status, 200)
     assert.deepEqual(seen[0], { authorization: undefined, apiKey: undefined }, "免密钥引擎不该收到认证头")
@@ -452,14 +473,51 @@ test("免密钥时 loader.fetch 剥掉 magpie 回填的 Authorization / x-api-ke
   }
 })
 
-test("登录方法给占位 key（magpie 要求必须给），占位值不会发出去", async () => {
-  const hooks = plugin({ baseUrl: "http://127.0.0.1:8080" })
+test("登录方法：keyless + 两个 prompts，authorize 先真探一次引擎", async () => {
+  const engine = await fakeEngine(realRoutes())
+  try {
+    const hooks = plugin({ baseUrl: engine.base })
+    const method = hooks.auth.methods[0]
+    assert.equal(method.type, "api")
+    // keyless 只对有 authorize 的 API 方法有效：GUI/CLI 跳过单独的 key 输入
+    assert.equal(method.keyless, true)
+    assert.deepEqual(
+      method.prompts.map((prompt) => prompt.key),
+      ["baseUrl", "apiKey"],
+      "先问地址，再问 key（答案进 metadata / key）",
+    )
+    for (const prompt of method.prompts) assert.equal(prompt.type, "text")
+
+    const ok = await method.authorize({ baseUrl: engine.base, apiKey: "" })
+    assert.equal(ok.type, "success")
+    assert.equal(ok.key, "", "免密钥时给空 key，magpie 不再单独要")
+    assert.deepEqual(ok.metadata, { baseUrl: engine.base }, "地址进 metadata，供 loader/models/usage 读")
+
+    // 不填地址时用 options.baseUrl
+    const defaulted = await method.authorize({})
+    assert.equal(defaulted.type, "success")
+    assert.equal(defaulted.metadata.baseUrl, engine.base)
+  } finally {
+    await engine.close()
+  }
+})
+
+test("登录方法：引擎探不通时返回 failed，说清原因", async () => {
+  const hooks = plugin({ baseUrl: "http://127.0.0.1:9" })
   const method = hooks.auth.methods[0]
-  assert.equal(method.type, "api")
-  const result = await method.authorize()
-  assert.equal(result.type, "success")
-  assert.equal(typeof result.key, "string")
-  assert.ok(result.key.length > 0, "magpie 的登录要求给出非空 key")
+  const failed = await method.authorize({ baseUrl: "http://127.0.0.1:9", apiKey: "" })
+  assert.equal(failed.type, "failed")
+  assert.match(failed.error, /探不通/)
+
+  // 401 的引擎：失败原因要说「要 API key」，不能签
+  const guarded = await fakeEngine({ "/v1/models": { status: 401, body: { error: { message: "no key" } } } })
+  try {
+    const denied = await method.authorize({ baseUrl: guarded.base, apiKey: "" })
+    assert.equal(denied.type, "failed")
+    assert.match(denied.error, /API key/)
+  } finally {
+    await guarded.close()
+  }
 })
 
 test("loader.fetch：引擎不可达时给可读错误，不抛", async () => {
@@ -531,30 +589,65 @@ test("多模型：/v1/status 只描述当前加载的模型，不套到别的模
   }
 })
 
-test("refresh:true 绕过 TTL，refreshSeconds 内也重新问引擎", async () => {
+test("每次列模型都真探一次：没有 TTL，也没有自动刷新", async () => {
   let modelsBody = fixture("models")
+  let hits = 0
   const engine = await fakeEngine({
     ...realRoutes(),
-    "/v1/models": () => ({ body: modelsBody }),
+    "/v1/models": () => {
+      hits += 1
+      return { body: modelsBody }
+    },
   })
   try {
-    const hooks = plugin({ baseUrl: engine.base, refreshSeconds: 3600, seats: ALL_SEATS })
+    const hooks = plugin({ baseUrl: engine.base, seats: ALL_SEATS })
     const first = await hooks.provider.models({ id: "basalt" }, {})
     assert.deepEqual(Object.keys(first).sort(), [CHAT, MESSAGES, RESPONSES].sort())
+    assert.equal(hits, 1)
 
-    // 引擎换了模型，TTL 内不刷新时还是旧的
+    // 引擎换了模型：不点刷新、不等 TTL，下一次列模型就看得见（1 秒合并窗过后）
     modelsBody = {
       ...fixture("models"),
       data: [{ ...fixture("models").data[0], id: "new-model" }],
     }
-    const cached = await hooks.provider.models({ id: "basalt" }, {})
-    assert.ok(cached[CHAT], "TTL 内应当命中缓存")
-
-    const refreshed = await hooks.provider.models({ id: "basalt" }, { refresh: true })
+    await new Promise((resolve) => setTimeout(resolve, 1100))
+    const second = await hooks.provider.models({ id: "basalt" }, {})
     assert.deepEqual(
-      Object.keys(refreshed).sort(),
+      Object.keys(second).sort(),
       [keyOf("new-model", "chat"), keyOf("new-model", "messages"), keyOf("new-model", "responses")].sort(),
     )
+    assert.equal(hits, 2, "每次列模型都是一次真探")
+  } finally {
+    await engine.close()
+  }
+})
+
+test("同一轮列模型共享一次探测（并发 + 1 秒合并窗），不会打四轮 HTTP", async () => {
+  let hits = 0
+  const engine = await fakeEngine({
+    ...realRoutes(),
+    "/v1/models": () => {
+      hits += 1
+      return { body: fixture("models") }
+    },
+  })
+  try {
+    const hooks = plugin({ baseUrl: engine.base, seats: ALL_SEATS })
+    const all = await Promise.all([
+      hooks.provider.models({ id: "basalt" }, {}),
+      hooks.provider.models({ id: "basalt" }, {}),
+      hooks.provider.models({ id: "basalt" }, {}),
+    ])
+    for (const models of all) assert.deepEqual(Object.keys(models).sort(), [CHAT, MESSAGES, RESPONSES].sort())
+    assert.equal(hits, 1, "并发调用只探一次")
+
+    // 合并窗内的下一次也复用，不再打引擎
+    await hooks.provider.models({ id: "basalt" }, {})
+    assert.equal(hits, 1)
+
+    // refresh:true（用户在 magpie 里点刷新）立刻真探
+    await hooks.provider.models({ id: "basalt" }, { refresh: true })
+    assert.equal(hits, 2)
   } finally {
     await engine.close()
   }
@@ -705,12 +798,16 @@ test("resolveOptions：options 与默认值合并，非法值回落", () => {
   const options = resolveOptions({ magpie: { option: noop } }, {
     baseUrl: "http://192.168.6.21:8081/v1",
     outputTokens: "0",
-    refreshSeconds: "abc",
+    tag: "false",
     seats: { messages: true },
   })
   assert.equal(options.baseUrl, "http://192.168.6.21:8081")
   assert.equal(options.outputTokens, 16384)
-  assert.equal(options.refreshSeconds, 60)
+  // 已经没有 refreshSeconds 这个选项了（不自动刷新）
+  assert.equal("refreshSeconds" in options, false)
+  // tag 默认开；"false" 这种字符串也算关
+  assert.equal(options.tag, false)
+  assert.equal(resolveOptions({ magpie: { option: noop } }, {}).tag, true)
   // 默认只开 chat；只写 messages:true 时 chat 仍是默认的 true、responses 保持默认的 false
   assert.deepEqual(options.seats, { chat: true, messages: true, responses: false })
   assert.equal(options.apiKey, "")
@@ -952,7 +1049,7 @@ test("开关改完不重启插件也生效：列模型时重新读", async () =>
       directory: mkdtempSync(join(tmpdir(), "basalt-cfg-")),
       magpie: { option: (id, key) => switches[key] === true },
     },
-    { baseUrl: engine.base, refreshSeconds: 0 },
+    { baseUrl: engine.base },
   )
   try {
     const first = await hooks.provider.models({ id: "basalt" }, {})
@@ -1081,4 +1178,216 @@ test("插件能表达的「免费」只有模型级 free:true（不是 provider 
   } finally {
     await engine.close()
   }
+})
+
+// —— v9：tag / 登录 prompts / 用量卡 / 探测预算 ——
+
+test("tag：<quant> · <ctxK>，262144 → 256K，524288 → 512K", async () => {
+  // n_ctx 262144 / 1024 = 256，所以 tag 是 "NVFP4 · 256K"（工单示例写的 262K 与它自己的换算规则不符，以规则为准）。
+  assert.equal(contextK(262144), "256K")
+  assert.equal(contextK(524288), "512K")
+  assert.equal(contextK(200000), "195K", "非整数 K 用 Math.round")
+  assert.equal(contextK(0), "")
+  assert.equal(contextK(undefined), "")
+
+  const engine = await fakeEngine(realRoutes())
+  try {
+    const models = await plugin({ baseUrl: engine.base, seats: ALL_SEATS }).provider.models({ id: "basalt" }, {})
+    for (const seat of ["chat", "messages", "responses"]) {
+      assert.equal(models[keyOf(MODEL, seat)].tag, "NVFP4 · 256K")
+      // 名字还是引擎 alias，量化只进 tag
+      assert.equal(models[keyOf(MODEL, seat)].name, MODEL)
+    }
+  } finally {
+    await engine.close()
+  }
+})
+
+test("tag：没有量化信息时只有 ctxK", async () => {
+  // /metrics 404 → 没有 quant，只剩上下文
+  const engine = await fakeEngine({
+    "/v1/models": { body: fixture("models") },
+    "/props": { body: fixture("props") },
+    "/v1/status": { body: fixture("status") },
+    "/health": { body: fixture("health") },
+  })
+  try {
+    const models = await plugin({ baseUrl: engine.base }).provider.models({ id: "basalt" }, {})
+    assert.equal(models[CHAT].tag, "256K")
+  } finally {
+    await engine.close()
+  }
+})
+
+test("tag：超过 16 字符按码点截断", () => {
+  const full = "NVFP4-ABLITERATED-EXTRA · 256K"
+  const long = modelTag({ quant: "NVFP4-ABLITERATED-EXTRA", context: 262144 }, { tag: true })
+  assert.equal([...long].length, 16, `截断到 16 字符：${long}`)
+  assert.equal(long, [...full].slice(0, 16).join(""), "就是整段的前 16 个码点")
+  assert.equal(long, "NVFP4-ABLITERATE")
+
+  // 空白折叠 + 控制字符剔除交给宿主之前先做一遍
+  const messy = modelTag({ quant: "NVFP4\u0007", context: 524288 }, {})
+  assert.equal(messy, "NVFP4 · 512K")
+})
+
+test("tag:false 时字段完全不存在", async () => {
+  const engine = await fakeEngine(realRoutes())
+  try {
+    const models = await plugin({ baseUrl: engine.base, tag: false }).provider.models({ id: "basalt" }, {})
+    assert.equal("tag" in models[CHAT], false)
+  } finally {
+    await engine.close()
+  }
+})
+
+test("usage：引擎正常时给显存 + 专家驻留两个窗口，数字全部可追溯", async () => {
+  const metrics = {
+    ...fixture("metrics"),
+    hardware: { gpus: [{ index: 0, mem_used: 16081903616, mem_total: 17103323136 }] },
+  }
+  const engine = await fakeEngine({ ...realRoutes(), "/metrics": { body: metrics } })
+  try {
+    const hooks = plugin({ baseUrl: engine.base })
+    const usage = await hooks.auth.usage(async () => ({ type: "api", key: "", metadata: { baseUrl: engine.base } }))
+    assert.equal(usage.plan, "本地引擎")
+    assert.equal(usage.windows.length, 2, "只要两个窗口，不要多")
+    const [vram, experts] = usage.windows
+
+    // 显存来自 /metrics hardware.gpus 的字节数（16081903616 / 2^30 = 15.0）
+    assert.equal(vram.name, "显存")
+    assert.equal(vram.display, "15.0 / 15.9 GiB")
+    assert.equal(vram.amount, 15)
+    assert.equal(vram.limit, 15.9)
+    assert.equal(vram.unit, "GiB")
+    assert.equal(vram.used, 94, "16081903616/17103323136 = 94.0%")
+
+    // 专家驻留来自 /metrics engine.expert_slots / expert_total
+    assert.equal(experts.name, "专家驻留")
+    assert.equal(experts.amount, 5682)
+    assert.equal(experts.limit, 10240)
+    assert.equal(experts.unit, "个")
+    assert.equal(experts.used, 55.5, "5682/10240 = 55.5%")
+    // 命中率来自 /v1/status last_timings（fixtures 里 cache_n=0/prompt_n=0 → 退到 /metrics 最后一条 hit_rate 0.999）
+    assert.equal(experts.display, "5,682 / 10,240 · 命中 99.9%")
+  } finally {
+    await engine.close()
+  }
+})
+
+test("usage：/metrics 404 时显存退回 /v1/status machine.gpu，不抛", async () => {
+  const engine = await fakeEngine({
+    ...realRoutes(),
+    "/metrics": { status: 404, body: { error: { message: "no metrics" } } },
+  })
+  try {
+    const usage = await readUsage(engine.base)
+    assert.equal(usage.windows.length, 1, "只剩显存窗口")
+    assert.equal(usage.windows[0].name, "显存")
+    // fixtures 的 status.machine.gpu：15013.0 / 16311.0 MiB
+    assert.equal(usage.windows[0].display, "14.7 / 15.9 GiB")
+    assert.equal(usage.windows[0].used, 92)
+  } finally {
+    await engine.close()
+  }
+})
+
+test("usage：/metrics 与 /v1/status 都不可用时给 error，不抛", async () => {
+  const engine = await fakeEngine({ "/v1/models": { body: fixture("models") } })
+  try {
+    const usage = await readUsage(engine.base)
+    assert.deepEqual(usage, { error: "引擎不可达" })
+  } finally {
+    await engine.close()
+  }
+})
+
+test("usage：引擎连不上时钩子返回 { error }，绝不抛给宿主", async () => {
+  const hooks = plugin({ baseUrl: "http://127.0.0.1:9" })
+  const usage = await hooks.auth.usage(async () => ({ type: "api", key: "" }))
+  assert.equal(usage.error, "引擎不可达")
+  assert.equal(usage.windows, undefined)
+})
+
+test("usage：窗口函数对半截数据不出数字（不编）", () => {
+  assert.equal(vramWindow(null, null), null)
+  assert.equal(expertWindow({ engine: { expert_slots: 100 } }, null), null, "没有 expert_total 就不出窗口")
+  assert.equal(expertWindow({ engine: { expert_slots: 100, expert_total: 0 } }, null), null)
+  // 只有命中率缺失时，display 里就不写命中那一段
+  const noHit = expertWindow({ engine: { expert_slots: 100, expert_total: 200 }, requests: [] }, {})
+  assert.equal(noHit.display, "100 / 200")
+})
+
+test("探测预算：引擎不应答时 models() 1.5 秒内放弃，不卡住「获取模型」", async () => {
+  const server = createServer(() => {
+    /* 永不回应 */
+  })
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
+  const base = `http://127.0.0.1:${server.address().port}`
+  try {
+    const hooks = plugin({ baseUrl: base })
+    const started = Date.now()
+    assert.deepEqual(await hooks.provider.models({ id: "basalt" }, {}), {})
+    const spent = Date.now() - started
+    assert.ok(spent < 2500, `单口 1.5 秒就该放弃，实际 ${spent}ms`)
+  } finally {
+    await new Promise((resolve) => server.close(resolve))
+  }
+})
+
+test("探测预算：能力口全部挂住时也不卡住，模型照出", async () => {
+  const server = createServer((req, res) => {
+    const path = String(req.url || "").split("?")[0]
+    if (path === "/v1/models") {
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify(fixture("models")))
+      return
+    }
+    /* 其它四个口一律不回应 */
+  })
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
+  const base = `http://127.0.0.1:${server.address().port}`
+  try {
+    const started = Date.now()
+    const models = await plugin({ baseUrl: base }).provider.models({ id: "basalt" }, {})
+    const spent = Date.now() - started
+    assert.ok(spent < 3600, `总预算 3 秒，实际 ${spent}ms`)
+    // 能力口全挂 → 只有 /v1/models 的信息，仍然出模型
+    assert.equal(models[CHAT].limit.context, 262144)
+  } finally {
+    await new Promise((resolve) => server.close(resolve))
+  }
+})
+
+test("不做自动刷新：插件源码里没有定时器，也没有 ctx.* 调用", () => {
+  const source = readFileSync(new URL("../lib/plugin.mjs", import.meta.url), "utf8")
+  // 注释里会提到 ctx（说明为什么不用它），只看代码本身
+  const code = source.replace(/\/\/.*$/gm, "")
+  assert.equal(/setInterval/.test(code), false, "不要定时器")
+  assert.equal(/ctx\s*\./.test(code), false, "不要碰 ctx 上任何（未文档的）方法")
+  assert.equal(/refreshSeconds|ctx\.refresh/.test(code), false, "未文档的 ctx.refresh / TTL 选项全部删掉")
+})
+
+test("usage：对着真实 /metrics 全文（含 hardware 与 experts_map）解析，不靠推断", () => {
+  // fixtures/metrics-live.json 是 http://192.168.6.21:8081/metrics 的原样响应（19KB）
+  const metrics = fixture("metrics-live")
+  const status = fixture("status")
+
+  const vram = vramWindow(metrics, status)
+  assert.equal(vram.name, "显存")
+  // hardware.gpus[0].mem_used=16081903616 / mem_total=17103323136 字节
+  assert.equal(vram.display, "15.0 / 15.9 GiB")
+  assert.equal(vram.used, 94)
+  assert.equal(vram.unit, "GiB")
+
+  const experts = expertWindow(metrics, status)
+  assert.equal(experts.amount, metrics.engine.expert_slots)
+  assert.equal(experts.limit, metrics.engine.expert_total)
+  assert.equal(experts.used, Math.round((metrics.engine.expert_slots / metrics.engine.expert_total) * 1000) / 10)
+  // 命中率来自 /v1/status last_timings（这份 fixture 里 cache_n=0/prompt_n=0 → 退到 /metrics 最后一条 hit_rate）
+  assert.match(experts.display, /^5,682 \/ 10,240 · 命中 \d+\.\d%$/)
+
+  // 一个数字都不硬编码：改引擎报的值，窗口跟着变
+  const swapped = { ...metrics, engine: { ...metrics.engine, expert_slots: 9760 } }
+  assert.equal(expertWindow(swapped, status).display.startsWith("9,760 / 10,240"), true)
 })
