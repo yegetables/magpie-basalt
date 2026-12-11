@@ -80,4 +80,24 @@ else
 fi
 
 echo
+echo "== 7) 协议：JSON 的 protocol 与两个界面开关（开关优先）"
+m plugin options magpie-basalt "{\"baseUrl\":\"$BASE\",\"protocol\":\"responses\"}" 2>&1 | tail -1
+# magpie 会把上一次列出的清单存在 plugin-providers.json 里；重新登录一次让它重新问插件。
+printf 'local-no-key\n' | m plugin login basalt >/dev/null 2>&1
+m plugin --json > "$sb/plugin-protocol.json" 2>/dev/null
+echo "-- protocol=responses："
+node "$here/scripts/inspect-json.mjs" "$sb/plugin-protocol.json" | head -3
+echo "-- 开关 use-messages 打开（优先级高于 protocol 选项）："
+m plugin options magpie-basalt '{"use-messages":true}' 2>&1 | tail -1
+printf 'local-no-key\n' | m plugin login basalt >/dev/null 2>&1
+m plugin --json > "$sb/plugin-switch.json" 2>/dev/null
+node "$here/scripts/inspect-json.mjs" "$sb/plugin-switch.json" | head -3
+echo "-- 两个开关都打开（responses 优先）："
+m plugin options magpie-basalt '{"use-responses":true}' 2>&1 | tail -1
+printf 'local-no-key\n' | m plugin login basalt >/dev/null 2>&1
+m plugin --json > "$sb/plugin-both.json" 2>/dev/null
+node "$here/scripts/inspect-json.mjs" "$sb/plugin-both.json" | head -3
+m plugin options magpie-basalt '{"use-responses":false,"use-messages":false}' >/dev/null 2>&1
+
+echo
 echo "== 沙箱留在 $sb"

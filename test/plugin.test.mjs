@@ -12,7 +12,7 @@ import { join } from "node:path"
 import { test } from "node:test"
 
 import { createBasaltPlugin } from "../lib/plugin.mjs"
-import { DEFAULTS, normalizeBase, resolveOptions } from "../lib/options.mjs"
+import { DEFAULTS, SWITCH_KEYS, normalizeBase, resolveOptions } from "../lib/options.mjs"
 import { fetchJson } from "../lib/probe.mjs"
 
 const fixture = (name) => JSON.parse(readFileSync(new URL(`./fixtures/${name}.json`, import.meta.url), "utf8"))
@@ -761,6 +761,323 @@ test("nameStyle 传垃圾值：一律回落 engine", async () => {
       const models = await plugin({ baseUrl: engine.base, nameStyle: bad }).provider.models({ id: "basalt" }, {})
       assert.equal(models[CHAT].name, MODEL, `nameStyle=${JSON.stringify(bad)}`)
     }
+  } finally {
+    await engine.close()
+  }
+})
+
+// ————————————————————————————————————————————————————————————————
+// 协议：protocol / alsoExpose / auth.options 的两个开关 / exclude
+// ————————————————————————————————————————————————————————————————
+
+const NPM_OF = {
+  chat: "@ai-sdk/openai-compatible",
+  responses: "@ai-sdk/openai",
+  messages: "@ai-sdk/anthropic",
+}
+
+/** 两个模型的引擎：用来验证 modelFilter（白名单）与 exclude（黑名单）。 */
+const twoModels = () => {
+  const rows = fixture("models")
+  return {
+    ...rows,
+    data: [
+      ...rows.data,
+      {
+        id: "llama-small",
+        object: "model",
+        status: { value: "idle" },
+        meta: { n_ctx: 8192 },
+        architecture: { input_modalities: ["text"] },
+      },
+    ],
+  }
+}
+
+test("protocol 三值：npm 与 url 跟着协议走；非法值回落 chat", async () => {
+  const engine = await fakeEngine(realRoutes())
+  try {
+    for (const [protocol, key] of [
+      ["chat", CHAT],
+      ["responses", RESPONSES],
+      ["messages", MESSAGES],
+    ]) {
+      const models = await plugin({ baseUrl: engine.base, protocol }).provider.models({ id: "basalt" }, {})
+      assert.deepEqual(Object.keys(models), [key], `protocol=${protocol} 只产出一个条目`)
+      assert.equal(models[key].api.npm, NPM_OF[protocol], `protocol=${protocol} 的 npm`)
+      assert.equal(models[key].provider.npm, NPM_OF[protocol])
+      assert.equal(models[key].api.url, `${engine.base}/v1`)
+      assert.equal(models[key].api.id, MODEL, "发给引擎的 model 字段不带协议后缀")
+      assert.equal(models[key].free, true)
+    }
+
+    // 非法值：回落 chat，不是报错、也不是空表
+    for (const bad of ["bogus", "openai", "", 42, null, {}, ["responses"]]) {
+      const models = await plugin({ baseUrl: engine.base, protocol: bad }).provider.models({ id: "basalt" }, {})
+      assert.deepEqual(Object.keys(models), [CHAT], `protocol=${JSON.stringify(bad)} 回落 chat`)
+    }
+    // 大小写/空格归一，不当作非法值
+    const spaced = await plugin({ baseUrl: engine.base, protocol: " Responses " }).provider.models({ id: "basalt" }, {})
+    assert.deepEqual(Object.keys(spaced), [RESPONSES])
+  } finally {
+    await engine.close()
+  }
+})
+
+test("protocol: responses 但 dialects 只报 chat → 回落 chat，并写一条日志", async () => {
+  const engine = await fakeEngine({
+    ...realRoutes(),
+    "/v1/status": { body: { ...fixture("status"), dialects: ["/v1/chat/completions"] } },
+  })
+  const lines = []
+  const original = console.log
+  console.log = (...args) => lines.push(args.join(" "))
+  try {
+    const models = await plugin({ baseUrl: engine.base, protocol: "responses" }).provider.models({ id: "basalt" }, {})
+    assert.deepEqual(Object.keys(models), [CHAT], "引擎不支持 responses 时回落 chat")
+    assert.equal(models[CHAT].api.npm, NPM_OF.chat)
+    const hits = lines.filter((line) => line.includes("引擎不支持 Responses"))
+    assert.equal(hits.length, 1, `应当只有一条回落日志，实际：${JSON.stringify(hits)}`)
+  } finally {
+    console.log = original
+    await engine.close()
+  }
+})
+
+test("回落顺序是 chat → responses → messages", async () => {
+  // 只报 messages：要 responses 也拿不到 responses，只能落 messages（chat 也没有）
+  const onlyMessages = await fakeEngine({
+    ...realRoutes(),
+    "/v1/status": { body: { ...fixture("status"), dialects: ["/v1/messages"] } },
+  })
+  // 只报 responses：要 messages 时回落 responses（chat 没有）
+  const onlyResponses = await fakeEngine({
+    ...realRoutes(),
+    "/v1/status": { body: { ...fixture("status"), dialects: ["/v1/responses"] } },
+  })
+  try {
+    const a = await plugin({ baseUrl: onlyMessages.base, protocol: "responses" }).provider.models({ id: "basalt" }, {})
+    assert.deepEqual(Object.keys(a), [MESSAGES])
+    const b = await plugin({ baseUrl: onlyResponses.base, protocol: "messages" }).provider.models({ id: "basalt" }, {})
+    assert.deepEqual(Object.keys(b), [RESPONSES])
+  } finally {
+    await onlyMessages.close()
+    await onlyResponses.close()
+  }
+})
+
+test("alsoExpose：额外协议一起产出，仍与 dialects 求交", async () => {
+  const engine = await fakeEngine(realRoutes())
+  try {
+    const two = await plugin({ baseUrl: engine.base, protocol: "chat", alsoExpose: ["responses"] }).provider.models(
+      { id: "basalt" },
+      {},
+    )
+    assert.deepEqual(Object.keys(two).sort(), [CHAT, RESPONSES].sort())
+    assert.equal(two[RESPONSES].api.npm, NPM_OF.responses)
+
+    const three = await plugin({
+      baseUrl: engine.base,
+      protocol: "chat",
+      alsoExpose: ["messages", "responses"],
+    }).provider.models({ id: "basalt" }, {})
+    assert.deepEqual(Object.keys(three).sort(), [CHAT, MESSAGES, RESPONSES].sort())
+
+    // 重复写主协议 / 非法项：不会多出条目
+    const deduped = await plugin({ baseUrl: engine.base, protocol: "chat", alsoExpose: ["chat", "bogus"] }).provider.models(
+      { id: "basalt" },
+      {},
+    )
+    assert.deepEqual(Object.keys(deduped), [CHAT])
+
+    // 引擎只报 chat：alsoExpose 里的 responses 被跳过
+    const onlyChat = await fakeEngine({
+      ...realRoutes(),
+      "/v1/status": { body: { ...fixture("status"), dialects: ["/v1/chat/completions"] } },
+    })
+    try {
+      const skipped = await plugin({ baseUrl: onlyChat.base, protocol: "chat", alsoExpose: ["responses"] }).provider.models(
+        { id: "basalt" },
+        {},
+      )
+      assert.deepEqual(Object.keys(skipped), [CHAT])
+    } finally {
+      await onlyChat.close()
+    }
+  } finally {
+    await engine.close()
+  }
+})
+
+test("auth.options：两个协议开关，key 是 magpie 认的形状，默认都关", () => {
+  const hooks = plugin({})
+  const declared = hooks.auth.options
+  assert.equal(declared.length, 2)
+  assert.deepEqual(
+    declared.map((option) => option.key),
+    [SWITCH_KEYS.responses, SWITCH_KEYS.messages],
+  )
+  for (const option of declared) {
+    // host.js 的 optionsOf 只收 [a-z0-9_-]{1,40}：驼峰会被静默丢掉，界面上根本不出现
+    assert.match(option.key, /^[a-z0-9_-]{1,40}$/)
+    assert.ok(option.label && option.label.length <= 60)
+    assert.equal(option.default, false)
+    assert.ok(option.labels?.zh, "中文界面要有一句更具体的说明")
+    assert.ok(option.description.length <= 300)
+  }
+})
+
+test("优先级：useResponses > useMessages > protocol 选项 > chat", () => {
+  const opt = (given, switches) =>
+    resolveOptions({ magpie: { option: (id, key) => switches?.[key] } }, given)
+
+  assert.equal(opt({}).protocol, "chat")
+  assert.equal(opt({ protocol: "messages" }).protocol, "messages")
+  assert.equal(opt({ protocol: "messages" }, { [SWITCH_KEYS.responses]: true }).protocol, "responses")
+  assert.equal(opt({ protocol: "chat" }, { [SWITCH_KEYS.messages]: true }).protocol, "messages")
+  // 两个都开：以 responses 为准
+  assert.equal(
+    opt({ protocol: "messages" }, { [SWITCH_KEYS.responses]: true, [SWITCH_KEYS.messages]: true }).protocol,
+    "responses",
+  )
+  // 开关关掉之后回到 protocol 选项
+  assert.equal(opt({ protocol: "messages" }, { [SWITCH_KEYS.responses]: false }).protocol, "messages")
+})
+
+test("开关改完不重启插件也生效：列模型时重新读", async () => {
+  const engine = await fakeEngine(realRoutes())
+  const switches = {}
+  const hooks = createBasaltPlugin(
+    {
+      directory: mkdtempSync(join(tmpdir(), "basalt-cfg-")),
+      magpie: { option: (id, key) => switches[key] === true },
+    },
+    { baseUrl: engine.base, refreshSeconds: 0 },
+  )
+  try {
+    const first = await hooks.provider.models({ id: "basalt" }, {})
+    assert.deepEqual(Object.keys(first), [CHAT])
+
+    switches[SWITCH_KEYS.responses] = true
+    const second = await hooks.provider.models({ id: "basalt" }, {})
+    assert.deepEqual(Object.keys(second), [RESPONSES], "开关打开后立刻换成 Responses")
+
+    switches[SWITCH_KEYS.messages] = true
+    const third = await hooks.provider.models({ id: "basalt" }, {})
+    assert.deepEqual(Object.keys(third), [RESPONSES], "responses 优先于 messages")
+
+    switches[SWITCH_KEYS.responses] = false
+    const fourth = await hooks.provider.models({ id: "basalt" }, {})
+    assert.deepEqual(Object.keys(fourth), [MESSAGES], "关掉 responses 后落到 messages")
+
+    switches[SWITCH_KEYS.messages] = false
+    const fifth = await hooks.provider.models({ id: "basalt" }, {})
+    assert.deepEqual(Object.keys(fifth), [CHAT], "两个都关掉回到默认 chat")
+  } finally {
+    await engine.close()
+  }
+})
+
+test("旧 seats 写法仍映射到 protocol / alsoExpose", () => {
+  const seat = (seats) => resolveOptions({ magpie: { option: noop } }, { seats })
+
+  // 只写 messages:true：chat 按默认补齐 → 主协议 chat，messages 额外暴露
+  const partial = seat({ messages: true })
+  assert.equal(partial.protocol, "chat")
+  assert.deepEqual(partial.alsoExpose, ["messages"])
+
+  const noChat = seat({ chat: false, messages: true, responses: true })
+  assert.equal(noChat.protocol, "responses", "按 chat → responses → messages 取第一个开着的")
+  assert.deepEqual(noChat.alsoExpose, ["messages"])
+
+  // 新写法优先：同时给 seats 与 protocol 时以 protocol 为准
+  const both = resolveOptions({ magpie: { option: noop } }, { protocol: "messages", seats: { chat: true } })
+  assert.equal(both.protocol, "messages")
+  assert.deepEqual(both.alsoExpose, [])
+
+  // 端到端：旧写法仍然产出同样多的条目
+  assert.equal(typeof seat({ chat: true, messages: true }).seats.messages, "boolean")
+})
+
+test("旧 seats 写法端到端：chat+messages 两个条目，三个全开三个条目", async () => {
+  const engine = await fakeEngine(realRoutes())
+  try {
+    const two = await plugin({ baseUrl: engine.base, seats: { chat: true, messages: true, responses: false } }).provider.models(
+      { id: "basalt" },
+      {},
+    )
+    assert.deepEqual(Object.keys(two).sort(), [CHAT, MESSAGES].sort())
+    const three = await plugin({ baseUrl: engine.base, seats: ALL_SEATS }).provider.models({ id: "basalt" }, {})
+    assert.deepEqual(Object.keys(three).sort(), [CHAT, MESSAGES, RESPONSES].sort())
+  } finally {
+    await engine.close()
+  }
+})
+
+test("exclude 按 id 子串排除；非法值等于不排除", async () => {
+  const engine = await fakeEngine({ ...realRoutes(), "/v1/models": { body: twoModels() } })
+  try {
+    const all = await plugin({ baseUrl: engine.base }).provider.models({ id: "basalt" }, {})
+    assert.deepEqual(Object.keys(all).sort(), [CHAT, keyOf("llama-small", "chat")].sort())
+
+    const dropped = await plugin({ baseUrl: engine.base, exclude: ["llama"] }).provider.models({ id: "basalt" }, {})
+    assert.deepEqual(Object.keys(dropped), [CHAT])
+
+    // 子串匹配、大小写不敏感
+    const upper = await plugin({ baseUrl: engine.base, exclude: ["LLAMA"] }).provider.models({ id: "basalt" }, {})
+    assert.deepEqual(Object.keys(upper), [CHAT])
+
+    // 非法值（对象、数字、空串、非协议名字符串）一律等于不排除
+    for (const bad of [{}, 42, null, "", [null, 7]]) {
+      const kept = await plugin({ baseUrl: engine.base, exclude: bad }).provider.models({ id: "basalt" }, {})
+      assert.equal(Object.keys(kept).length, 2, `exclude=${JSON.stringify(bad)} 不该排除任何模型`)
+    }
+
+    // 与 modelFilter（白名单）互补：白名单留 llama，黑名单再排掉它就空了
+    const whitelisted = await plugin({ baseUrl: engine.base, modelFilter: "llama" }).provider.models({ id: "basalt" }, {})
+    assert.deepEqual(Object.keys(whitelisted), [keyOf("llama-small", "chat")])
+    const empty = await plugin({ baseUrl: engine.base, modelFilter: "llama", exclude: ["llama"] }).provider.models(
+      { id: "basalt" },
+      {},
+    )
+    assert.deepEqual(empty, {})
+  } finally {
+    await engine.close()
+  }
+})
+
+test("config 钩子不写 magpie 的用户设置（countFree / unredacted / proxy / limitRestOff）", async () => {
+  // 源码依据：internal/plugin/providers.go 的 PluginProvider 没有这些字段；
+  // 它们是 internal/provider 里用户的设置，只有 magpie 的供应商编辑器能写。
+  for (const protocol of ["chat", "responses", "messages"]) {
+    const cfg = {}
+    await plugin({ baseUrl: "http://127.0.0.1:9", protocol }).config(cfg)
+    const provider = cfg.provider.basalt
+    for (const key of ["countFree", "unredacted", "proxy", "limitRestOff", "baseAPI", "apiKey"]) {
+      assert.equal(
+        Object.prototype.hasOwnProperty.call(provider, key),
+        false,
+        `config 里不能出现 ${key}（插件设不了，写了也只是噪声）`,
+      )
+    }
+    assert.deepEqual(Object.keys(provider).sort(), ["api", "models", "name", "npm"])
+    // npm 跟着主协议走（条目自己的 npm 会在 models 钩子里再逐条覆盖）
+    assert.equal(provider.npm, NPM_OF[protocol])
+  }
+})
+
+test("插件能表达的「免费」只有模型级 free:true（不是 provider 的 countFree）", async () => {
+  const engine = await fakeEngine(realRoutes())
+  try {
+    const models = await plugin({ baseUrl: engine.base, protocol: "responses" }).provider.models({ id: "basalt" }, {})
+    assert.equal(models[RESPONSES].free, true)
+    assert.deepEqual(models[RESPONSES].cost, {
+      input: 0,
+      output: 0,
+      cache_read: 0,
+      cache_write: 0,
+      cache: { read: 0, write: 0 },
+    })
   } finally {
     await engine.close()
   }

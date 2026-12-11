@@ -1,7 +1,7 @@
 # magpie-basalt
 
 给 **任意本地推理引擎** 用的 Magpie 插件：填一个 `baseUrl`，它自己问引擎「你有什么模型、什么能力」，
-然后把每个模型注册成供应商 `basalt` 下的**一个条目**（默认只开 chat 座位，见[为什么默认只有一个条目](#为什么默认只有一个条目)）。
+然后把每个模型注册成供应商 `basalt` 下的**一个条目**（默认用 chat 协议，见[为什么默认只有一个条目](#为什么默认只有一个条目)）。
 
 - 跨机也能用：引擎跑在另一台机器上（例如 `http://192.168.6.21:8081`），插件在 magpie 容器里只发 HTTP。
 - 元数据全部来自引擎真实响应（`/props` → `/v1/status` → `/health` → `/v1/models` → `/metrics`），不写死模型名、不写死模态。
@@ -36,10 +36,13 @@ GUI 里也可以：设置 › Plugins › 本地模型 › 填 baseUrl（写进 
   "apiKey": "",                       // 空 = 不发 Authorization（magpie 回填的占位头也会被剥掉）
   "outputTokens": 16384,              // 引擎 n_predict = -1（不限）时用它
   "contextTokens": 262144,            // 引擎一个口都不报上下文时的保守值
-  "seats": { "chat": true, "messages": false, "responses": false }, // 默认只开 chat：一个模型一个条目
+  "protocol": "chat",                 // chat | responses | messages：这个模型用哪一种协议（决定 npm 与路径）
+  "alsoExpose": [],                   // 额外同时暴露的协议，例如 ["responses"]；空 = 只暴露主协议
+  "seats": { "chat": true, "messages": false, "responses": false }, // 已弃用，映射到 protocol / alsoExpose
   "reasoningLevels": ["none", "low", "medium", "high", "max"],
   "refreshSeconds": 60,               // 模型清单缓存时长；0 = 每次列模型都问引擎
   "modelFilter": "",                  // 逗号分隔的子串白名单，空 = 全部
+  "exclude": [],                      // 按 id 子串排除的黑名单，空 = 不排除
   "maxConcurrency": 0,                // 0 = 自动（用引擎报的槽位）；正数 = 钉死
   "nameStyle": "engine"               // engine = 显示名就是引擎 alias；seat = <alias> · Chat（本地 NVFP4）
 }
@@ -47,18 +50,77 @@ GUI 里也可以：设置 › Plugins › 本地模型 › 填 baseUrl（写进 
 
 改完 options 会重载插件宿主，不用重启 magpie 容器。
 
-`seats` 只写要改的那几项就行（没写的用默认值），例如只额外打开 messages：
+`seats`（旧写法，已弃用）只写要改的那几项就行（没写的按默认值补齐），插件会把它映射成
+`protocol` + `alsoExpose`：**开着的协议里第一个**当主协议（按 `chat → responses → messages` 排），
+其余进 `alsoExpose`。同时写了 `protocol` 时以 `protocol` 为准。
 
 ```json
-{ "seats": { "chat": true, "messages": true, "responses": false } }
+{ "seats": { "chat": true, "messages": true, "responses": false } }  // ≡ { "protocol": "chat", "alsoExpose": ["messages"] }
 ```
 
-注意 `seats` 还要与引擎 `/v1/status` 的 `dialects` 求交：**引擎不支持的协议，开了也不会出现**
-（引擎不报 `dialects` 时按三个都支持处理）。
+新配置请直接用 `protocol` / `alsoExpose`，`seats` 只为老配置保留。
 
-## 模型座位
+## 协议：用哪一种（protocol / alsoExpose / 两个开关）
 
-**默认一个模型只注册一个条目**：
+一个条目只能声明一种 `npm`（= 一种上游协议），`protocol` 就是选那一种：
+
+| `protocol` | `npm` | 引擎路径 |
+|---|---|---|
+| `"chat"`（默认） | `@ai-sdk/openai-compatible` | `/v1/chat/completions` |
+| `"responses"` | `@ai-sdk/openai` | `/v1/responses` |
+| `"messages"` | `@ai-sdk/anthropic` | `/v1/messages` |
+
+非法值（拼错、非字符串）一律回落 `chat`；大小写与前后空格会被归一。
+选中的协议还要与引擎 `/v1/status` 的 `dialects` 求交：**引擎不支持时按 `chat → responses → messages`
+找第一个支持的**，并写一条日志（`[basalt] 引擎不支持 Responses…，改用 Chat`）。
+`alsoExpose` 里的协议同样求交，引擎不支持的直接跳过并记一条日志。
+
+### 三个切换入口
+
+同一件事有三个入口，从「点一下」到「写配置」：
+
+1. **设置 › 供应商 › 本地模型 › 开关**（点一下，宿主重载，立即生效）
+   - 「用 Responses 协议」→ 主协议换成 `responses`
+   - 「用 Messages 协议」→ 主协议换成 `messages`
+   - 优先级：**`useResponses` > `useMessages` > `protocol` 选项 > 默认 `chat`**（两个都开以 Responses 为准）
+2. **设置 › 插件 › 本地模型 › Options（JSON）**，改 `protocol`（可再写 `alsoExpose`）
+3. **终端**：
+   - `magpie plugin options magpie-basalt '{"protocol":"responses"}'`（package options）
+   - `magpie plugin options magpie-basalt '{"use-responses":true}'`（开关；`magpie plugin options`
+     按「插件声明过的 key」分辨：声明过的是开关，其余写进 plugins.json 的 options）
+
+开关的 key 是 **`use-responses` / `use-messages`**（小写连字符），不是驼峰：magpie 的
+`host.js` 只收 `[a-z0-9_-]{1,40}`，写成 `useResponses` 会被静默丢掉，界面上根本不出现。
+
+前两个开关是插件唯一能在界面上提供的机制：magpie 的 `auth.options` 只支持布尔开关
+（`internal/plugin/providers.go` 的 `Option`：`key / label / description / default / confirm / labels…`，
+**没有 text / number 类型**），所以 `protocol` 这种多值选择只能放 JSON options。
+开关的值由宿主保存，每次列模型时插件重新读一遍，改完不用重启 magpie。
+
+## 免费与脱敏怎么开
+
+这两项是 **magpie 的用户设置，插件无权也不该设**。源码依据：`internal/plugin/providers.go` 的
+`PluginProvider` 只有 `Models / Accounts / SignedIn / AuthType / AccountID / MaxConcurrency / MaxAccounts /
+Single / Importable / ImportFrom / CLI / Passthrough / FellBack / ListError / Quiet`，**没有 `CountFree`、
+`Unredacted`、`BaseAPI`、`Proxy`、`LimitRestOff`**；这几个是 `provider.Provider`（用户设置）的字段，
+由 `internal/gui/providers.go` 的供应商编辑器写进去（`pr.Unredacted = in.Unredacted`、`pr.CountFree = in.CountFree`）。
+`internal/provider/unredacted.go` 的注释原话：*the user set Unredacted … a plugin's provider never had the switch*。
+
+所以在 magpie 界面里勾：
+
+```
+设置 › 供应商 › 本地模型（basalt）
+  ☑ 免费（CountFree）          ← 让它在「Free 优先 / 最便宜」排序里被当作零成本
+  ☑ 发送请求不脱敏（Unredacted）← 模型 id 原样显示，不再变成 btwh3-68v-g4d__zgoyyxxx 这种哈希
+```
+
+插件这边能表达的「免费」只有**模型级 `free: true`**（`internal/plugin/providers.go` 的 `Free bool`
+注释：*the plan serves it at no cost to its allowance*），本插件给每个模型都设了它，
+`cost` 也全是 0；界面上那个 `CountFree` 开关仍然要用户自己勾——插件写不进去。
+
+## 模型条目与 key
+
+**默认一个模型只注册一个条目**（主协议 = `chat`）：
 
 | key | 协议（`npm`） | 引擎路径 |
 |---|---|---|
@@ -74,7 +136,7 @@ GUI 里也可以：设置 › Plugins › 本地模型 › 填 baseUrl（写进 
 显示名默认就是引擎报的 alias，原样复用、零修饰：`name = qwen4-35b-a3b`。
 要改显示名，改引擎那边的 alias（见下一节），插件自动跟随。
 
-需要多开座位时（很少见，理由见下节），每个开启的座位各一个条目，一律带后缀：
+需要多开协议时（很少见，理由见下节），用 `alsoExpose` 额外暴露，每个协议各一个条目，一律带后缀：
 
 | key | 协议（`npm`） | 引擎路径 |
 |---|---|---|
@@ -82,7 +144,8 @@ GUI 里也可以：设置 › Plugins › 本地模型 › 填 baseUrl（写进 
 | `<modelId>__messages` | `@ai-sdk/anthropic` | `/v1/messages` |
 | `<modelId>__responses` | `@ai-sdk/openai` | `/v1/responses` |
 
-座位开不开由 `options.seats` 决定，再与 `/v1/status` 的 `dialects` 求交（引擎不说就按三个都支持）。
+出哪几个条目由 `protocol`（主协议）+ `alsoExpose`（额外）决定，再与 `/v1/status` 的 `dialects` 求交
+（引擎不说就按三个都支持）；旧写法 `seats` 仍然映射到这两个键。
 
 ## 为什么默认只有一个条目
 
@@ -93,17 +156,18 @@ GUI 里也可以：设置 › Plugins › 本地模型 › 填 baseUrl（写进 
    hands it to the plugin's fetch"*。agent 用 Responses 或 Messages 调 `basalt/<modelId>__chat`，
    gateway 会翻译成 chat/completions 再交给插件，引擎照样能答。
 3. **其他供应商都是一个模型一个条目**（deepseek、openrouter、openai 等都是如此），
-   没有任何一家把同一模型登记三次。三个座位是原插件的特殊做法，**只有在需要直连原生端点时才开**。
+   没有任何一家把同一模型登记三次。多协议条目是原插件的特殊做法，**只有在需要直连原生端点时才开**。
 
-什么时候该开额外座位：
+什么时候该开额外协议：
 
-| 场景 | 座位 |
+| 场景 | 配置 |
 |---|---|
-| 日常（推荐） | 只 chat |
-| Claude Code 且在意 `thinking` 块原样透传 | 加 `messages`（走原生 `/v1/messages`） |
-| 用 OpenAI Responses 原生特性（如 `previous_response_id`） | 加 `responses` |
+| 日常（推荐） | `protocol: "chat"`，`alsoExpose: []` |
+| Claude Code 且在意 `thinking` 块原样透传 | `protocol: "messages"`（走原生 `/v1/messages`） |
+| 用 OpenAI Responses 原生特性（如 `previous_response_id`） | `protocol: "responses"` |
+| 同一个模型既想直连 chat 又想直连 responses | `protocol: "chat"`, `alsoExpose: ["responses"]` |
 
-额外座位是同一个模型的重复注册：模型列表里会多出条目、按名字选模型时要多分辨一次，
+额外协议是同一个模型的重复注册：模型列表里会多出条目、按名字选模型时要多分辨一次，
 所以只在确实需要那个原生协议时打开。
 
 ## 显示名从哪来
@@ -216,7 +280,9 @@ magpie 的模型条目只有 `limit` / `modalities` / `reasoning` / `tool_call` 
 
 ```sh
 node --test test/          # 离线单测：fixtures 是真实 Basalt 响应（含 /metrics）
-node scripts/live.mjs http://192.168.6.21:8081    # 直接对真引擎跑一遍钩子
+node scripts/live.mjs http://192.168.6.21:8081                        # 直接对真引擎跑一遍钩子（默认 chat）
+node scripts/live.mjs http://192.168.6.21:8081 --protocol responses   # 换成 Responses 协议
+node scripts/live.mjs http://192.168.6.21:8081 --protocol chat --also messages,responses  # 三个协议一起出
 scripts/verify-sandbox.sh  # 在隔离沙箱里装一遍 + 过验收（不碰生产 magpie）
 ```
 
