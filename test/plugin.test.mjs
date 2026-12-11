@@ -12,7 +12,7 @@ import { join } from "node:path"
 import { test } from "node:test"
 
 import { createBasaltPlugin } from "../lib/plugin.mjs"
-import { normalizeBase, resolveOptions } from "../lib/options.mjs"
+import { DEFAULTS, normalizeBase, resolveOptions } from "../lib/options.mjs"
 import { fetchJson } from "../lib/probe.mjs"
 
 const fixture = (name) => JSON.parse(readFileSync(new URL(`./fixtures/${name}.json`, import.meta.url), "utf8"))
@@ -72,11 +72,13 @@ const MODEL = "qwen4-35b-a3b"
 const CHAT = keyOf(MODEL, "chat")
 const MESSAGES = keyOf(MODEL, "messages")
 const RESPONSES = keyOf(MODEL, "responses")
+// 默认只开 chat；要验证「多座位」行为的用例显式把三个都打开，不依赖默认值。
+const ALL_SEATS = { chat: true, messages: true, responses: true }
 
-test("真引擎 fixtures：三个座位、元数据全部来自引擎", async () => {
+test("真引擎 fixtures：三个座位（显式全开）、元数据全部来自引擎", async () => {
   const engine = await fakeEngine(realRoutes())
   try {
-    const hooks = plugin({ baseUrl: engine.base })
+    const hooks = plugin({ baseUrl: engine.base, seats: ALL_SEATS })
     const models = await hooks.provider.models({ id: "basalt" }, {})
     assert.deepEqual(Object.keys(models).sort(), [CHAT, MESSAGES, RESPONSES].sort())
 
@@ -121,7 +123,7 @@ test("真引擎 fixtures：三个座位、元数据全部来自引擎", async ()
 test("三个座位都带后缀，不会被 magpie 的云端目录按模型名匹配到价格", async () => {
   const engine = await fakeEngine(realRoutes())
   try {
-    const models = await plugin({ baseUrl: engine.base }).provider.models({ id: "basalt" }, {})
+    const models = await plugin({ baseUrl: engine.base, seats: ALL_SEATS }).provider.models({ id: "basalt" }, {})
     for (const [key, model] of Object.entries(models)) {
       assert.match(key, /__(chat|messages|responses)$/, `${key} 必须带座位后缀`)
       assert.equal(model.id, key)
@@ -231,13 +233,13 @@ test("连不上但有缓存：返回上一次成功的模型", async () => {
   let base
   try {
     base = engine.base
-    const warm = await plugin({ baseUrl: base }, { directory }).provider.models({ id: "basalt" }, {})
+    const warm = await plugin({ baseUrl: base, seats: ALL_SEATS }, { directory }).provider.models({ id: "basalt" }, {})
     assert.equal(Object.keys(warm).length, 3)
   } finally {
     await engine.close()
   }
   // 同一个地址，但引擎已经关了：新进程（新插件实例）也要能读出缓存。
-  const cold = await plugin({ baseUrl: base }, { directory }).provider.models({ id: "basalt" }, {})
+  const cold = await plugin({ baseUrl: base, seats: ALL_SEATS }, { directory }).provider.models({ id: "basalt" }, {})
   assert.deepEqual(Object.keys(cold).sort(), [CHAT, MESSAGES, RESPONSES].sort())
   assert.equal(cold[CHAT].limit.context, 262144)
 })
@@ -277,7 +279,7 @@ test("HTTP 401 + 同地址缓存：用缓存兜底", async () => {
 
   // 同一个端口换成「要 key 的引擎」不现实，这里直接复用缓存路径：
   // 地址相同、引擎已关闭 → 走 last()，与 401 分支同一段代码。
-  const models = await plugin({ baseUrl: base }, { directory }).provider.models({ id: "basalt" }, {})
+  const models = await plugin({ baseUrl: base, seats: ALL_SEATS }, { directory }).provider.models({ id: "basalt" }, {})
   assert.equal(Object.keys(models).length, 3)
 })
 
@@ -293,7 +295,7 @@ test("模型 loaded=false 仍然列出", async () => {
     "/health": { body: { ...fixture("health"), loaded: false } },
   })
   try {
-    const models = await plugin({ baseUrl: engine.base }).provider.models({ id: "basalt" }, {})
+    const models = await plugin({ baseUrl: engine.base, seats: ALL_SEATS }).provider.models({ id: "basalt" }, {})
     assert.equal(Object.keys(models).length, 3)
   } finally {
     await engine.close()
@@ -308,21 +310,76 @@ test("dialects 只报 chat：只开 chat 座位", async () => {
     },
   })
   try {
-    const models = await plugin({ baseUrl: engine.base }).provider.models({ id: "basalt" }, {})
+    // 三个座位都要求打开，但引擎只报 chat 一种协议 → 只出 chat
+    const models = await plugin({ baseUrl: engine.base, seats: ALL_SEATS }).provider.models({ id: "basalt" }, {})
     assert.deepEqual(Object.keys(models), [CHAT])
   } finally {
     await engine.close()
   }
 })
 
-test("options.seats 关掉某个座位", async () => {
+test("seats 要与引擎 dialects 求交：引擎不报 /v1/messages，开了也不出现", async () => {
+  const engine = await fakeEngine({
+    ...realRoutes(),
+    "/v1/status": {
+      body: { ...fixture("status"), dialects: ["/v1/chat/completions", "/v1/responses"] },
+    },
+  })
+  try {
+    const models = await plugin({ baseUrl: engine.base, seats: ALL_SEATS }).provider.models({ id: "basalt" }, {})
+    assert.deepEqual(Object.keys(models).sort(), [CHAT, RESPONSES].sort())
+    assert.equal(models[MESSAGES], undefined, "引擎不支持 /v1/messages 时不能凭空注册 messages 座位")
+  } finally {
+    await engine.close()
+  }
+})
+
+test("默认 seats 只开 chat：一个模型只产出一个条目", async () => {
   const engine = await fakeEngine(realRoutes())
   try {
-    const models = await plugin({
-      baseUrl: engine.base,
-      seats: { chat: true, messages: false, responses: false },
-    }).provider.models({ id: "basalt" }, {})
+    const models = await plugin({ baseUrl: engine.base }).provider.models({ id: "basalt" }, {})
     assert.deepEqual(Object.keys(models), [CHAT])
+    // key 仍带 __chat 后缀（躲开 magpie 云端目录的同名匹配），不是裸 modelId
+    assert.ok(CHAT.endsWith("__chat"))
+    assert.equal(models[CHAT].api.npm, "@ai-sdk/openai-compatible")
+    assert.equal(models[CHAT].api.id, MODEL)
+  } finally {
+    await engine.close()
+  }
+})
+
+test("默认值就是 chat-only：DEFAULTS 与 resolveOptions 一致，不会被悄悄补开", () => {
+  assert.deepEqual(DEFAULTS.seats, { chat: true, messages: false, responses: false })
+  assert.deepEqual(resolveOptions({ magpie: { option: noop } }, {}).seats, {
+    chat: true,
+    messages: false,
+    responses: false,
+  })
+})
+
+test("options.seats 按需开座位：messages → 2 个，responses → 3 个", async () => {
+  const engine = await fakeEngine(realRoutes())
+  try {
+    const one = await plugin({ baseUrl: engine.base }).provider.models({ id: "basalt" }, {})
+    assert.deepEqual(Object.keys(one), [CHAT])
+
+    const two = await plugin({
+      baseUrl: engine.base,
+      seats: { chat: true, messages: true, responses: false },
+    }).provider.models({ id: "basalt" }, {})
+    assert.deepEqual(Object.keys(two).sort(), [CHAT, MESSAGES].sort())
+    assert.equal(two[MESSAGES].api.npm, "@ai-sdk/anthropic")
+
+    const three = await plugin({ baseUrl: engine.base, seats: ALL_SEATS }).provider.models({ id: "basalt" }, {})
+    assert.deepEqual(Object.keys(three).sort(), [CHAT, MESSAGES, RESPONSES].sort())
+    assert.equal(three[RESPONSES].api.npm, "@ai-sdk/openai")
+
+    // 座位各自独立：只开 messages 也行
+    const onlyMessages = await plugin({
+      baseUrl: engine.base,
+      seats: { chat: false, messages: true, responses: false },
+    }).provider.models({ id: "basalt" }, {})
+    assert.deepEqual(Object.keys(onlyMessages), [MESSAGES])
   } finally {
     await engine.close()
   }
@@ -331,7 +388,7 @@ test("options.seats 关掉某个座位", async () => {
 test("modelFilter 是逗号分隔的子串白名单", async () => {
   const engine = await fakeEngine(realRoutes())
   try {
-    const kept = await plugin({ baseUrl: engine.base, modelFilter: "QWEN" }).provider.models({ id: "basalt" }, {})
+    const kept = await plugin({ baseUrl: engine.base, modelFilter: "QWEN", seats: ALL_SEATS }).provider.models({ id: "basalt" }, {})
     assert.equal(Object.keys(kept).length, 3)
     const dropped = await plugin({ baseUrl: engine.base, modelFilter: "llama" }).provider.models({ id: "basalt" }, {})
     assert.deepEqual(dropped, {})
@@ -481,7 +538,7 @@ test("refresh:true 绕过 TTL，refreshSeconds 内也重新问引擎", async () 
     "/v1/models": () => ({ body: modelsBody }),
   })
   try {
-    const hooks = plugin({ baseUrl: engine.base, refreshSeconds: 3600 })
+    const hooks = plugin({ baseUrl: engine.base, refreshSeconds: 3600, seats: ALL_SEATS })
     const first = await hooks.provider.models({ id: "basalt" }, {})
     assert.deepEqual(Object.keys(first).sort(), [CHAT, MESSAGES, RESPONSES].sort())
 
@@ -515,7 +572,7 @@ test("/metrics：batch_slots 是并发的第二兜底，quant 只进日志，其
   }
   const engine = await fakeEngine(realRoutes())
   try {
-    const hooks = plugin({ baseUrl: engine.base }, { client })
+    const hooks = plugin({ baseUrl: engine.base, seats: ALL_SEATS }, { client })
     const models = await hooks.provider.models({ id: "basalt" }, {})
     assert.equal(Object.keys(models).length, 3)
     // quant/kv 探测到了，但默认不进显示名
@@ -649,23 +706,24 @@ test("resolveOptions：options 与默认值合并，非法值回落", () => {
     baseUrl: "http://192.168.6.21:8081/v1",
     outputTokens: "0",
     refreshSeconds: "abc",
-    seats: { messages: false },
+    seats: { messages: true },
   })
   assert.equal(options.baseUrl, "http://192.168.6.21:8081")
   assert.equal(options.outputTokens, 16384)
   assert.equal(options.refreshSeconds, 60)
-  assert.deepEqual(options.seats, { chat: true, messages: false, responses: true })
+  // 默认只开 chat；只写 messages:true 时 chat 仍是默认的 true、responses 保持默认的 false
+  assert.deepEqual(options.seats, { chat: true, messages: true, responses: false })
   assert.equal(options.apiKey, "")
   // 没写 nameStyle 时默认复用引擎 alias
   assert.equal(options.nameStyle, "engine")
 })
 
-test("显示名默认复用引擎 alias：三个座位同名，不加后缀/括号/量化", async () => {
+test("显示名默认复用引擎 alias：多座位同名，不加后缀/括号/量化", async () => {
   const engine = await fakeEngine(realRoutes())
   try {
     // 不传 nameStyle / 显式 engine / 大小写与空白变体，都必须是引擎 alias 原样
     for (const nameStyle of [undefined, "engine", "ENGINE", " engine "]) {
-      const models = await plugin({ baseUrl: engine.base, nameStyle }).provider.models({ id: "basalt" }, {})
+      const models = await plugin({ baseUrl: engine.base, nameStyle, seats: ALL_SEATS }).provider.models({ id: "basalt" }, {})
       for (const seat of ["chat", "messages", "responses"]) {
         const model = models[keyOf(MODEL, seat)]
         assert.equal(model.name, MODEL, `nameStyle=${String(nameStyle)} seat=${seat}`)
@@ -681,7 +739,7 @@ test("显示名默认复用引擎 alias：三个座位同名，不加后缀/括�
 test('nameStyle="seat"：恢复 <alias> · Chat（本地 NVFP4）', async () => {
   const engine = await fakeEngine(realRoutes())
   try {
-    const models = await plugin({ baseUrl: engine.base, nameStyle: "seat" }).provider.models({ id: "basalt" }, {})
+    const models = await plugin({ baseUrl: engine.base, nameStyle: "seat", seats: ALL_SEATS }).provider.models({ id: "basalt" }, {})
     assert.equal(models[CHAT].name, `${MODEL} · Chat（本地 NVFP4）`)
     assert.equal(models[MESSAGES].name, `${MODEL} · Messages（本地 NVFP4）`)
     assert.equal(models[RESPONSES].name, `${MODEL} · Responses（本地 NVFP4）`)

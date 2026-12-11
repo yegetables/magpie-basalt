@@ -1,7 +1,7 @@
 # magpie-basalt
 
 给 **任意本地推理引擎** 用的 Magpie 插件：填一个 `baseUrl`，它自己问引擎「你有什么模型、什么能力」，
-然后把 Chat / Messages / Responses 三个协议座位注册成供应商 `basalt`。
+然后把每个模型注册成供应商 `basalt` 下的**一个条目**（默认只开 chat 座位，见[为什么默认只有一个条目](#为什么默认只有一个条目)）。
 
 - 跨机也能用：引擎跑在另一台机器上（例如 `http://192.168.6.21:8081`），插件在 magpie 容器里只发 HTTP。
 - 元数据全部来自引擎真实响应（`/props` → `/v1/status` → `/health` → `/v1/models` → `/metrics`），不写死模型名、不写死模态。
@@ -36,7 +36,7 @@ GUI 里也可以：设置 › Plugins › 本地模型 › 填 baseUrl（写进 
   "apiKey": "",                       // 空 = 不发 Authorization（magpie 回填的占位头也会被剥掉）
   "outputTokens": 16384,              // 引擎 n_predict = -1（不限）时用它
   "contextTokens": 262144,            // 引擎一个口都不报上下文时的保守值
-  "seats": { "chat": true, "messages": true, "responses": true },
+  "seats": { "chat": true, "messages": false, "responses": false }, // 默认只开 chat：一个模型一个条目
   "reasoningLevels": ["none", "low", "medium", "high", "max"],
   "refreshSeconds": 60,               // 模型清单缓存时长；0 = 每次列模型都问引擎
   "modelFilter": "",                  // 逗号分隔的子串白名单，空 = 全部
@@ -47,26 +47,64 @@ GUI 里也可以：设置 › Plugins › 本地模型 › 填 baseUrl（写进 
 
 改完 options 会重载插件宿主，不用重启 magpie 容器。
 
+`seats` 只写要改的那几项就行（没写的用默认值），例如只额外打开 messages：
+
+```json
+{ "seats": { "chat": true, "messages": true, "responses": false } }
+```
+
+注意 `seats` 还要与引擎 `/v1/status` 的 `dialects` 求交：**引擎不支持的协议，开了也不会出现**
+（引擎不报 `dialects` 时按三个都支持处理）。
+
 ## 模型座位
 
-每个被发现到的模型 × 每个开启的座位 = 一个条目，**三个座位一律带后缀**：
+**默认一个模型只注册一个条目**：
 
-| key | 协议 | 引擎路径 |
+| key | 协议（`npm`） | 引擎路径 |
 |---|---|---|
 | `<modelId>__chat` | `@ai-sdk/openai-compatible` | `/v1/chat/completions` |
-| `<modelId>__responses` | `@ai-sdk/openai` | `/v1/responses` |
-| `<modelId>__messages` | `@ai-sdk/anthropic` | `/v1/messages` |
 
 `id`（magpie 里看到的模型 key）就是带后缀的那个；发给引擎的 `model` 字段永远是**不带后缀**的 `<modelId>`。
 
 后缀不是装饰：magpie 会拿**模型 key** 去匹配它自己的云端模型目录（models.dev）里的同名条目。
 不带后缀的 key（例如 `qwen4-35b-a3b`）会正好命中目录里同名的云端模型，于是本地免费模型被按云端价格计价
 （实测只有 chat 座位被污染成 `0.00000006 / 0.00000036`，另两个座位因为带后缀躲过了）。
-三个座位一视同仁带后缀之后，`magpie model price basalt/<modelId>__chat` 回报的就是 `$0/$0`，不再需要手工 `magpie model price` 压价。
+带后缀之后，`magpie model price basalt/<modelId>__chat` 回报的就是 `$0/$0`，不再需要手工 `magpie model price` 压价。
 
-显示名默认就是引擎报的 alias，原样复用、零修饰：三个座位都叫 `qwen4-35b-a3b`，靠 key 的后缀区分。
+显示名默认就是引擎报的 alias，原样复用、零修饰：`name = qwen4-35b-a3b`。
 要改显示名，改引擎那边的 alias（见下一节），插件自动跟随。
-座位开不开由 `/v1/status` 的 `dialects` 决定（引擎不说就三个全开），再与 `options.seats` 求交。
+
+需要多开座位时（很少见，理由见下节），每个开启的座位各一个条目，一律带后缀：
+
+| key | 协议（`npm`） | 引擎路径 |
+|---|---|---|
+| `<modelId>__chat` | `@ai-sdk/openai-compatible` | `/v1/chat/completions` |
+| `<modelId>__messages` | `@ai-sdk/anthropic` | `/v1/messages` |
+| `<modelId>__responses` | `@ai-sdk/openai` | `/v1/responses` |
+
+座位开不开由 `options.seats` 决定，再与 `/v1/status` 的 `dialects` 求交（引擎不说就按三个都支持）。
+
+## 为什么默认只有一个条目
+
+1. **每个模型条目只能声明一种 `npm`**（一种上游协议）。`npm` 决定 magpie 把请求发到
+   `/chat/completions`、`/responses` 还是 `/messages`，所以「同一个模型 + 三种协议」只能靠三个条目表达。
+2. **但一个条目就够了**：magpie 的 gateway 会把 agent 发来的任意 API 翻译成该模型声明的那一种——
+   官方原话是 *"An agent can send in any API. The gateway translates the request into the API the model speaks …
+   hands it to the plugin's fetch"*。agent 用 Responses 或 Messages 调 `basalt/<modelId>__chat`，
+   gateway 会翻译成 chat/completions 再交给插件，引擎照样能答。
+3. **其他供应商都是一个模型一个条目**（deepseek、openrouter、openai 等都是如此），
+   没有任何一家把同一模型登记三次。三个座位是原插件的特殊做法，**只有在需要直连原生端点时才开**。
+
+什么时候该开额外座位：
+
+| 场景 | 座位 |
+|---|---|
+| 日常（推荐） | 只 chat |
+| Claude Code 且在意 `thinking` 块原样透传 | 加 `messages`（走原生 `/v1/messages`） |
+| 用 OpenAI Responses 原生特性（如 `previous_response_id`） | 加 `responses` |
+
+额外座位是同一个模型的重复注册：模型列表里会多出条目、按名字选模型时要多分辨一次，
+所以只在确实需要那个原生协议时打开。
 
 ## 显示名从哪来
 
@@ -88,8 +126,8 @@ Basalt 的 alias（basalt_*.json 里的 models[0].alias，由 Studio 预设写�
 
 | 值 | `name` 长什么样 | 说明 |
 |---|---|---|
-| `"engine"`（默认） | `qwen4-35b-a3b` | 引擎 alias 原样，零修饰；三个座位同名 |
-| `"seat"` | `qwen4-35b-a3b · Chat（本地 NVFP4）` | 旧行为，给「三个座位同名看着难受」的人用；括号里的量化来自 `/metrics`，拿不到就只写「本地」 |
+| `"engine"`（默认） | `qwen4-35b-a3b` | 引擎 alias 原样，零修饰；多开座位时它们同名 |
+| `"seat"` | `qwen4-35b-a3b · Chat（本地 NVFP4）` | 旧行为，给「多开座位时同名看着难受」的人用；括号里的量化来自 `/metrics`，拿不到就只写「本地」 |
 
 非法值（拼错、非字符串）一律回落 `"engine"`。发给引擎的 `model` 字段永远是 `<modelId>`，两种风格都一样。
 

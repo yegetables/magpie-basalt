@@ -45,7 +45,7 @@ m plugin --json > "$sb/plugin.json" 2>"$sb/plugin.err"
 node "$here/scripts/inspect-json.mjs" "$sb/plugin.json"
 
 echo
-echo "== 3) 验收 3：provider test basalt（三个协议各发一个极小请求）"
+echo "== 3) 验收 3：provider test basalt（默认只有一个条目，发一个极小请求）"
 m provider test basalt 2>&1 | grep -E '✓|✗'
 echo "-- 逐模型："
 m provider test basalt "$(node "$here/scripts/inspect-json.mjs" "$sb/plugin.json" --model-ids | head -1)" 2>&1 | grep -E '✓|✗'
