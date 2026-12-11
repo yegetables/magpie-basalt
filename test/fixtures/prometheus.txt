@@ -8,3 +8,5 @@ vllm:gpu_cache_usage_perc 0.42
 vllm:num_requests_running 3
 process_resident_memory_bytes 1.2345e+09
 some_other_metric{model="qwen4-35b-a3b",foo="bar"} 99
+# HELP llamacpp:model_info Engine facts in labels (no stable series names across engines)
+llamacpp:model_info{model="qwen4-35b-a3b",version="0.7.2",quant="NVFP4",kv="nvfp4",expert_slots="5682",expert_total="10240",batch_slots="1"} 1

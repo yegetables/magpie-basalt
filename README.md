@@ -4,7 +4,8 @@
 然后把每个模型注册成供应商 `basalt` 下的**一个条目**（默认用 chat 协议，见[为什么默认只有一个条目](#为什么默认只有一个条目)）。
 
 - 跨机也能用：引擎跑在另一台机器上（例如 `http://192.168.6.21:8081`），插件在 magpie 容器里只发 HTTP。
-- 元数据全部来自引擎真实响应（`/props` → `/v1/status` → `/health` → `/v1/models` → `/metrics`），不写死模型名、不写死模态。
+- 元数据全部来自引擎真实响应，只认 llama.cpp 方言的四个口（见[引擎来源](#引擎来源只有四个口)）：
+  `GET /v1/models`、`GET /props` + `/health`、`GET /metrics`、`GET /v1/status`。上下文取它们报的**最小值**。
 - 免密钥引擎可以不带 key；将来要 key 时填 `apiKey` 即可。
 - 本地跑 = 零成本：所有模型 `cost` 全 0、`free: true`。
 - 不拥有任何进程：没有 `strata launch`、没有 CLI 探测、没有端口扫描。
@@ -92,6 +93,32 @@ GUI 里也可以：设置 › Plugins › 本地模型 › 点「登录」，按
 ```
 
 新配置请直接用 `protocol` / `alsoExpose`，`seats` 只为老配置保留。
+
+## 引擎来源：只有四个口
+
+llama.cpp 方言就够覆盖 llm 侧的全部信息，所以插件只认四个来源（`lib/engine/sources/` 下一个文件一个来源）：
+
+| 来源 id | 口 | 给什么 |
+|---|---|---|
+| `openai` | `GET /v1/models` | 模型清单：`meta.n_ctx`、`architecture.input_modalities`、加载状态 |
+| `llamacpp` | `GET /props`、`GET /health` | 单槽上下文、`n_predict`、视觉/视频、工具、推理声明 |
+| `metrics` | `GET /metrics` | 量化 / KV / 专家驻留 / 显存；JSON（Basalt）与 Prometheus 文本都认 |
+| `basalt` | `GET /v1/status` | 只有 Basalt 有：方言、并发、结构化输出、`last_timings` |
+
+LM Studio 底层就是 llama.cpp（`/v1/models` 是它的标准口），llama.cpp 自己也提供 OpenAI 兼容接口和 WebUI，
+所以它们都不需要单独的来源文件；Ollama 不在支持的四个口之内。
+
+### 怎么加一个引擎
+
+```js
+// 1) 在 sources/ 新建 xxx.mjs，导出 { id, kind, endpoints: [{ id, path, accept, parse(body, ctx) }] }
+// 2) parse 只返回 { models?, model?, facts?, info? }，字段名照 facts.mjs 的标准名
+// 3) 在 index.mjs 的 SOURCES 数组里按优先级插入（顺序 = 优先级）
+// 不需要改 models.mjs / plugin.mjs / options.mjs。
+```
+
+`SOURCES` 是 `index.mjs` 里的显式常量，**数组顺序就是字段优先级**（上下文例外，见下节）。
+还没用上的引擎**不写空壳文件**：真要用时再按上面三步加，删掉空壳的代价比留着更小。
 
 ## 协议：用哪一种（protocol / alsoExpose / 两个开关）
 
@@ -283,7 +310,7 @@ tag = `${quant} · ${ctxK}`      // 例：NVFP4 · 256K
 
 | 事件 | 行为 |
 |---|---|
-| 任何人调 `provider.models`（`/v1/models` 列表、供应商编辑器打开、`magpie provider models`） | **真探一次**引擎（`/v1/models` → `/props` + `/v1/status` + `/health` + `/metrics`） |
+| 任何人调 `provider.models`（`/v1/models` 列表、供应商编辑器打开、`magpie provider models`） | **真探一次**引擎（`/v1/models` + `/props` + `/health` + `/metrics` + `/v1/status`，同一 path 只请求一次） |
 | 同一轮里的并发/连续调用（多协议多个条目、编辑器刚打开又被 CLI 问一次） | 共享同一次结果：in-flight 合并 + **1 秒合并窗** |
 | 用户点「获取模型」/ 宿主传 `refresh: true` | 跳过合并窗，立刻真探一次——**这就是手动刷新** |
 | options 改了（切协议、关 tag） | magpie 宿主自己重新列模型（文档：*a change reaches the plugin without a restart*），插件不用主动做什么 |
@@ -299,8 +326,8 @@ tag = `${quant} · ${ctxK}`      // 例：NVFP4 · 256K
 
 | 字段 | 取值顺序 |
 |---|---|
-| `limit.context` | `/props` `default_generation_settings.n_ctx` → `/v1/status` `context.native` → `/health` `max_context` → `/v1/models` `meta.n_ctx` → `/metrics` `engine.max_context` → `options.contextTokens` |
-| `limit.output` | `/props` `params.n_predict`（`-1` = 不限，用 `options.outputTokens`） |
+| `limit.context` | **所有来源报的容量里最小的那个**（`/props` `default_generation_settings.n_ctx`、`/v1/status` `context.native`、`/health` `max_context`、`/v1/models` `meta.n_ctx`、`/metrics` `engine.max_context`）；一个都没报才用 `options.contextTokens` |
+| `limit.output` | `min(/props` `params.n_predict`, `options.outputTokens`, `limit.context`)；`n_predict = -1`（不限）时等于 `min(options.outputTokens, limit.context)` |
 | 并发上限 | `/v1/status` `concurrency.serving` → `/metrics` `engine.batch_slots` → `/props` `total_slots` → `options.maxConcurrency` → `1` |
 | 显示名 | `/v1/models` 的 `id`（= 引擎 alias）原样；`options.nameStyle` 只管要不要拼座位/量化 |
 | `tag` | `<quant> · <ctxK>`：`/metrics` `engine.quant` + 上下文换算（`262144 → 256K`），按码点截到 16 字符；`options.tag: false` 时不输出 |
@@ -310,11 +337,27 @@ tag = `${quant} · ${ctxK}`      // 例：NVFP4 · 256K
 | `reasoning` + `variants` | `/props` `chat_template_caps.supports_reasoning_effort`（拿不到按 false，`variants` 随之为空） |
 | `cost` / `free` | 固定全 0 / `true` |
 
+### 上下文为什么取最小值
+
+每个口报的都是某种「容量」，但口径不一样：
+
+| 口 | 报的是什么 |
+|---|---|
+| `/v1/models` `meta.n_ctx` | 模型的训练上限，或服务端配置 |
+| `/props` `default_generation_settings.n_ctx` | llama.cpp `--parallel N` 下的**单槽**上限——一次请求真能用的 |
+| `/health` `max_context` | 常见是训练上限 |
+
+**一次请求实际能用的 = 这些里最小的那个。** 取 min 不必吵「谁更权威」，而且对 magpie 更安全：
+它拿这个数字做压缩/裁剪决策，取大值会让请求越过引擎的上下文上限、被引擎 400。
+
+打平时（两个口报同一个数）按「谁最接近一次请求的实际容量」记来源：
+`/props` > `/v1/status` > `/health` > `/v1/models` > `/metrics` > 缓存。
+
 `/props`、`/v1/status`、`/health`、`/metrics` 描述的都是「当前加载的那个模型」：只有当它的模型名对得上模型 id
 （或引擎只报一个模型）时才采用，不会把 A 模型的能力安到 B 模型头上。
 
-`/metrics` 是纯补充口：404、返回 Prometheus 文本、或 JSON 里没有 `engine` 块，都**静默跳过**，
-不写进降级日志，也不影响其它口。
+`/metrics` 是纯补充口：404、两种形状都不是（既不是 JSON 也没有白名单 gauge）、或 JSON 里没有 `engine` 块，
+都**静默跳过**，不写进降级日志，也不影响其它口。
 
 ## 引擎有、magpie 模型形状里没字段的能力
 

@@ -10,12 +10,12 @@ import { readFileSync } from "node:fs"
 import { createServer } from "node:http"
 import { test } from "node:test"
 
-import { discover, sourcePath, SOURCE_ORDER } from "../lib/engine/index.mjs"
-import { mergeFacts, sameModel } from "../lib/engine/facts.mjs"
-import { WHITELIST, parsePrometheus, source as prometheusSource } from "../lib/engine/sources/prometheus.mjs"
-import { source as lmstudioSource } from "../lib/engine/sources/lmstudio.mjs"
-import { sources as ollamaSources } from "../lib/engine/sources/ollama.mjs"
+import { discover, sourcePath, SOURCES, SOURCE_ORDER } from "../lib/engine/index.mjs"
+import { CONTEXT_TIE_ORDER, mergeFacts, pickContext, sameModel } from "../lib/engine/facts.mjs"
+import { WHITELIST, parseLabels, parsePrometheus, source as metricsSource } from "../lib/engine/sources/metrics.mjs"
 import { source as openaiSource } from "../lib/engine/sources/openai.mjs"
+import { buildSeatModels } from "../lib/models.mjs"
+import { resolveOptions } from "../lib/options.mjs"
 
 const fixture = (name) =>
   name.endsWith(".txt")
@@ -57,7 +57,7 @@ const realRoutes = () => ({
   "/metrics": { body: fixture("metrics") },
 })
 
-/** /v1/models 不带 meta.n_ctx：让上下文往下一级（/props → status → health → metrics → 默认）走。 */
+/** /v1/models 不带 meta.n_ctx：让上下文只剩其它口报的值。 */
 const modelsWithoutContext = () => {
   const rows = fixture("models")
   return { ...rows, data: [{ ...rows.data[0], meta: undefined }] }
@@ -70,6 +70,12 @@ const probe = async (routes, extra = {}) => {
   } finally {
     await engine.close()
   }
+}
+
+/** discovery → 一个 chat 条目（看 variants / modalities 用）。 */
+const seatsOf = (discovery, options = {}) => {
+  const resolved = resolveOptions({}, { baseUrl: "http://127.0.0.1:1", ...options })
+  return buildSeatModels(discovery, resolved, "http://127.0.0.1:1", ["chat"])
 }
 
 // —— sameModel：能力归属的唯一口径（P0-2）——
@@ -100,11 +106,11 @@ test("mergeFacts：先到先得，每个字段记来源；空值等于没说", (
   const merged = mergeFacts([
     { source: "basalt-status", facts: { context: 262144 } },
     { source: "llamacpp-props", facts: { context: 8192, tools: true } },
-    { source: "basalt-metrics", facts: { quant: "NVFP4", tools: false } },
+    { source: "metrics", facts: { quant: "NVFP4", tools: false } },
   ])
   assert.deepEqual(merged.context, { value: 262144, from: "basalt-status" })
   assert.deepEqual(merged.tools, { value: true, from: "llamacpp-props" }, "同一个字段后来的不许覆盖")
-  assert.deepEqual(merged.quant, { value: "NVFP4", from: "basalt-metrics" })
+  assert.deepEqual(merged.quant, { value: "NVFP4", from: "metrics" })
 
   const skipped = mergeFacts([
     { source: "a", facts: { context: null, output: "", image: undefined, tools: Number.NaN } },
@@ -130,60 +136,64 @@ test("mergeFacts：先到先得，每个字段记来源；空值等于没说", (
   assert.deepEqual(mergeFacts(undefined), {})
 })
 
-// —— 清单来源：/v1/models 是「之一」，不是硬依赖（P0-1）——
+// —— 上下文：min 胜（不是「谁更权威」）——
 
-test("SOURCE_ORDER 把清单来源排在事实来源前面；顺序就是优先级", () => {
-  for (const id of ["openai-models", "lmstudio-models", "ollama-tags"]) {
-    const index = SOURCE_ORDER.indexOf(id)
-    assert.notEqual(index, -1, `${id} 必须在 SOURCE_ORDER 里`)
-    assert.ok(index < SOURCE_ORDER.indexOf("llamacpp-props"), `${id} 的清单字段要比 /props 优先`)
-  }
+test("pickContext：取所有来源里最小的那个，打平时按 tie-break 顺序", () => {
+  const picked = pickContext([
+    { source: "openai-models", facts: { context: 262144 } },
+    { source: "llamacpp-props", facts: { context: 8192 } },
+    { source: "basalt-status", facts: { context: 262144 } },
+  ])
+  assert.deepEqual(picked, { value: 8192, from: "llamacpp-props" }, "min 胜")
+
+  const tie = pickContext([
+    { source: "openai-models", facts: { context: 8192 } },
+    { source: "llamacpp-props", facts: { context: 8192 } },
+  ])
+  assert.deepEqual(tie, { value: 8192, from: "llamacpp-props" }, "相同值记 /props（最接近一次请求）")
+
+  const tieWithoutProps = pickContext([
+    { source: "metrics", facts: { context: 4096 } },
+    { source: "llamacpp-health", facts: { context: 4096 } },
+  ])
+  assert.equal(tieWithoutProps.from, "llamacpp-health", "tie-break 顺序：props > status > health > models > metrics > cache")
+
+  // 空值 / 0 / 负数都不算来源
+  assert.equal(
+    pickContext([
+      { source: "a", facts: { context: 0 } },
+      { source: "b", facts: { context: -1 } },
+      { source: "c", facts: {} },
+    ]),
+    null,
+  )
+  assert.equal(pickContext([]), null)
+  assert.equal(CONTEXT_TIE_ORDER[0], "llamacpp-props")
+})
+
+// —— 来源表：恰好四个（不能再多一个空壳）——
+
+test("SOURCES 恰好四项：openai / llamacpp / metrics / basalt，顺序就是优先级", () => {
+  assert.deepEqual(
+    SOURCES.map((source) => source.id),
+    ["openai", "llamacpp", "metrics", "basalt"],
+  )
+  assert.equal(SOURCES.length, 4)
+  // 每个来源的端点：openai 是清单口，别的都是事实口
+  const endpoints = SOURCES.flatMap((source) => source.endpoints)
+  assert.deepEqual(
+    endpoints.map((endpoint) => endpoint.path),
+    ["/v1/models", "/props", "/health", "/metrics", "/v1/status"],
+  )
+  assert.deepEqual(SOURCE_ORDER, ["openai-models", "llamacpp-props", "llamacpp-health", "metrics", "basalt-status"])
   assert.equal(sourcePath("basalt-status"), "/v1/status")
   assert.equal(sourcePath("openai-models"), "/v1/models")
+  assert.equal(sourcePath("metrics"), "/metrics")
 })
 
-test("/v1/models 404 时试 /api/v0/models（LM Studio 原生清单）", async () => {
-  const result = await probe({
-    "/v1/models": { status: 404, body: { error: "not found" } },
-    "/api/v0/models": { body: fixture("lmstudio-models") },
-  })
-  assert.equal(result.ok, true)
-  assert.equal(result.reason, null)
-  assert.deepEqual(
-    result.models.map((model) => model.id),
-    ["qwen/qwen3-8b", "llama-3.2-3b-instruct"],
-  )
-  const [first, second] = result.models
-  assert.equal(first.context, 40960, "max_context_length → context")
-  assert.equal(first.quant, "Q4_K_M", "quantization → quant")
-  assert.equal(first.loaded, true, "state=loaded → loaded")
-  assert.equal(first.tools, true, "capabilities 里的 tool_use")
-  assert.equal(first._provenance.context, "lmstudio-models")
-  assert.equal(second.loaded, false, "state=not-loaded → loaded=false")
-  assert.equal(second.image, true, "capabilities 里的 vision")
-})
+// —— 清单来源：/v1/models 是唯一清单口（llama.cpp 自己也报模态）——
 
-test("/v1/models 与 /api/v0/models 都 404 时才试 /api/tags，并顺手探 /api/ps", async () => {
-  const result = await probe({
-    "/v1/models": { status: 404, body: {} },
-    "/api/v0/models": { status: 404, body: {} },
-    "/api/tags": { body: fixture("ollama-tags") },
-    "/api/ps": { body: fixture("ollama-ps") },
-  })
-  assert.equal(result.ok, true)
-  assert.deepEqual(
-    result.models.map((model) => model.id),
-    ["qwen4:35b", "llama3.2:3b"],
-  )
-  const loaded = result.models[0]
-  assert.equal(loaded.context, 32768, "/api/ps 的 context_length")
-  assert.equal(loaded._provenance.context, "ollama-ps")
-  assert.equal(loaded.loaded, true)
-  assert.equal(loaded.quant, "Q4_K_M", "details.quantization_level → quant")
-  assert.equal(result.models[1].loaded, true, "清单里没有加载状态时默认列出")
-})
-
-test("清单口一个都拿不到但 /health 200：reason=no-list，用缓存清单 + 新事实拼（模型不消失）", async () => {
+test("清单口一个都拿不到但能力口通了：reason=no-list，用缓存清单 + 新事实拼", async () => {
   const cachedModels = [{ id: MODEL, context: 4096, output: 111, image: true, tools: true, reasoning: false }]
   const result = await probe(
     {
@@ -195,12 +205,12 @@ test("清单口一个都拿不到但 /health 200：reason=no-list，用缓存清
   assert.equal(result.ok, true)
   assert.equal(result.reason, "no-list")
   assert.equal(result.models.length, 1)
-  // /health 报了名字且对得上 → 新探到的上下文优先于缓存（缓存排最后）
   assert.equal(result.models[0].id, MODEL)
-  assert.equal(result.models[0].context, 262144)
-  assert.equal(result.models[0]._provenance.context, "llamacpp-health")
-  // 输出上限这次没探到（/props 不在）→ 默认值 + default
-  assert.equal(result.models[0].output, 16384)
+  // 新探到的 /health 262144 与缓存 4096 取 min → 4096（缓存也是来源，标「缓存」）
+  assert.equal(result.models[0].context, 4096)
+  assert.equal(result.models[0]._provenance.context, "cache")
+  // 输出：n_predict 没探到 → 默认 16384，再被上下文 4096 夹住
+  assert.equal(result.models[0].output, 4096)
   assert.equal(result.models[0]._provenance.output, "default")
   assert.ok(result.errors.some((line) => line.includes("模型清单口都不可用")))
 })
@@ -233,24 +243,47 @@ test("连不上（连接层失败）：立即 unreachable，不把预算烧在�
 
 // 能力归属的用例在 test/engine-attribution.test.mjs（P0-2），这里只看上下文/输出与降级。
 
-// —— 上下文 / 输出：每一级都验一次（P0-3）——
+// —— 上下文 / 输出：min 规则，每一级都验一次——
 
-test("context 优先级：清单字段 > /props > /v1/status > /health > /metrics > 默认", async () => {
+test("context 打架时取最小：清单 262144 vs /props 8192 → 8192（provenance 记 props）", async () => {
+  const result = await probe({
+    ...realRoutes(),
+    "/props": {
+      body: { ...fixture("props"), default_generation_settings: { n_ctx: 8192, params: { n_predict: -1 } } },
+    },
+  })
+  assert.equal(result.models[0].context, 8192)
+  assert.equal(result.models[0]._provenance.context, "llamacpp-props")
+})
+
+test("context 相同时 provenance 记 /props", async () => {
+  const result = await probe({
+    ...realRoutes(),
+    "/v1/models": { body: { ...fixture("models"), data: [{ ...fixture("models").data[0], meta: { n_ctx: 16384 } }] } },
+    "/props": {
+      body: { ...fixture("props"), default_generation_settings: { n_ctx: 16384, params: { n_predict: -1 } } },
+    },
+  })
+  assert.equal(result.models[0].context, 16384)
+  assert.equal(result.models[0]._provenance.context, "llamacpp-props")
+})
+
+test("context 的每一级来源（源缺席时才轮到下一级，取到的都是最小非空值）", async () => {
   const cases = [
     {
-      name: "1. 清单字段（meta.n_ctx）",
+      name: "1. 全都报同一个值 → 记 /props",
       routes: realRoutes(),
       want: 262144,
-      from: "openai-models",
+      from: "llamacpp-props",
     },
     {
-      name: "2. /props default_generation_settings.n_ctx",
+      name: "2. /v1/models 不报上下文 → 仍取其它口的最小值（/props）",
       routes: { ...realRoutes(), "/v1/models": { body: modelsWithoutContext() } },
       want: 262144,
       from: "llamacpp-props",
     },
     {
-      name: "3. /v1/status context.native",
+      name: "3. /props 404 → /v1/status 的 context.native",
       routes: {
         ...realRoutes(),
         "/v1/models": { body: modelsWithoutContext() },
@@ -260,39 +293,36 @@ test("context 优先级：清单字段 > /props > /v1/status > /health > /metric
       from: "basalt-status",
     },
     {
-      name: "4. /health max_context",
+      name: "4. /props 与 /v1/status 都 404 → /health max_context",
       routes: {
-        ...realRoutes(),
         "/v1/models": { body: modelsWithoutContext() },
         "/props": { status: 404, body: {} },
-        "/v1/status": { body: { ...fixture("status"), context: undefined } },
+        "/v1/status": { status: 404, body: {} },
+        "/health": { body: fixture("health") },
+        "/metrics": { status: 404, body: {} },
       },
       want: 262144,
       from: "llamacpp-health",
     },
     {
-      name: "5. /metrics engine.max_context",
-      routes: {
-        ...realRoutes(),
-        "/v1/models": { body: modelsWithoutContext() },
-        "/props": { status: 404, body: {} },
-        "/v1/status": { body: { ...fixture("status"), context: undefined } },
-        "/health": { body: { ...fixture("health"), max_context: undefined } },
-        "/metrics": {
-          body: { ...fixture("metrics"), engine: { ...fixture("metrics").engine, max_context: 131072 } },
-        },
-      },
-      want: 131072,
-      from: "basalt-metrics",
+      name: "5. 只有清单报 → openai-models",
+      routes: { "/v1/models": { body: fixture("models") }, "/metrics": { status: 404, body: {} } },
+      want: 262144,
+      from: "openai-models",
     },
     {
-      name: "6. options.contextTokens（默认值）",
+      name: "6. 只剩 /metrics → metrics",
       routes: {
-        ...realRoutes(),
         "/v1/models": { body: modelsWithoutContext() },
-        "/props": { status: 404, body: {} },
-        "/v1/status": { body: { ...fixture("status"), context: undefined } },
-        "/health": { body: { ...fixture("health"), max_context: undefined } },
+        "/metrics": { body: { ...fixture("metrics"), engine: { ...fixture("metrics").engine, max_context: 131072 } } },
+      },
+      want: 131072,
+      from: "metrics",
+    },
+    {
+      name: "7. 一个口都不报 → 默认值",
+      routes: {
+        "/v1/models": { body: modelsWithoutContext() },
         "/metrics": { status: 404, body: {} },
       },
       want: 200000,
@@ -314,26 +344,27 @@ test("context 优先级：清单字段 > /props > /v1/status > /health > /metric
   }
 })
 
-test("n_predict 是正数就用它；超过 16384 按 16384 收", async () => {
-  const result = await probe({
-    ...realRoutes(),
-    "/props": {
-      body: { ...fixture("props"), default_generation_settings: { n_ctx: 65536, params: { n_predict: 65536 } } },
-    },
-  })
-  assert.equal(result.models[0].output, 16384, "上限 16384")
-  assert.equal(result.models[0]._provenance.output, "llamacpp-props", "值是引擎报的（被上限截断）")
-  assert.equal(result.models[0].nPredict, 65536, "引擎原话保留在 nPredict 里")
-})
-
-test("n_predict = -1（不限）→ 用默认输出上限，provenance 标 default", async () => {
+test("n_predict = -1（不限）→ min(默认输出上限, context)，provenance 标 default", async () => {
   const result = await probe(realRoutes())
-  assert.equal(result.models[0].nPredict, -1, "引擎原话是 -1")
-  assert.equal(result.models[0].output, 16384)
-  assert.equal(result.models[0]._provenance.output, "default")
+  const model = result.models[0]
+  assert.equal(model.nPredict, -1, "引擎原话是 -1")
+  assert.equal(model.output, 16384)
+  assert.equal(model._provenance.output, "default")
+  // 上下文比它小的时候，夹到上下文
+  const tight = await probe({
+    ...realRoutes(),
+    "/v1/models": { body: { ...fixture("models"), data: [{ ...fixture("models").data[0], meta: { n_ctx: 4096 } }] } },
+    "/props": { status: 404, body: {} },
+    "/v1/status": { body: { ...fixture("status"), context: undefined } },
+    "/health": { body: { ...fixture("health"), max_context: undefined } },
+    "/metrics": { status: 404, body: {} },
+  })
+  assert.equal(tight.models[0].context, 4096, "-1 时上下文取清单的 4096")
+  assert.equal(tight.models[0].output, 4096, "输出被上下文夹住")
+  assert.equal(tight.models[0]._provenance.output, "default")
 })
 
-test("limit.output 永远 ≤ limit.context", async () => {
+test("n_predict = 8192 且 context 4096 → 夹到 4096，provenance 记 props + 被夹原因", async () => {
   const result = await probe({
     ...realRoutes(),
     "/v1/models": { body: { ...fixture("models"), data: [{ ...fixture("models").data[0], meta: { n_ctx: 4096 } }] } },
@@ -343,14 +374,46 @@ test("limit.output 永远 ≤ limit.context", async () => {
   })
   const model = result.models[0]
   assert.equal(model.context, 4096)
-  assert.equal(model.output, 4096, "输出被上下文夹住")
+  assert.equal(model.output, 4096)
   assert.ok(model.output <= model.context)
+  assert.equal(model.nPredict, 8192, "引擎原话保留")
+  assert.equal(model._provenance.output, "llamacpp-props")
+  assert.match(model._provenance.outputCapped, /≤context:4096/)
 })
 
-test("引擎没报 reasoning 声明 → reasoning=false 且没有 provenance.reasoning", async () => {
-  const result = await probe({ ...realRoutes(), "/props": { status: 404, body: {} } })
-  assert.equal(result.models[0].reasoning, false)
-  assert.equal("reasoning" in result.models[0]._provenance, false)
+test("output = min(n_predict, options.outputTokens, context)：outputTokens 也是上界", async () => {
+  const result = await probe(
+    {
+      ...realRoutes(),
+      "/props": {
+        body: { ...fixture("props"), default_generation_settings: { n_ctx: 65536, params: { n_predict: 65536 } } },
+      },
+    },
+    { defaults: { contextTokens: 262144, outputTokens: 4096 } },
+  )
+  const model = result.models[0]
+  assert.equal(model.output, 4096, "被 options.outputTokens 夹住")
+  assert.equal(model.nPredict, 65536, "引擎原话保留")
+  assert.equal(model._provenance.output, "llamacpp-props")
+  assert.match(model._provenance.outputCapped, /≤outputTokens:4096/)
+})
+
+// —— reasoning：只跟引擎的声明走（档位枚举是 commit 2 的事）——
+
+test("引擎既不声明 supports_reasoning_effort 也不给枚举 → 不给 variants、reasoning=false", async () => {
+  const discovery = await probe({
+    ...realRoutes(),
+    "/props": {
+      body: {
+        ...fixture("props"),
+        chat_template_caps: { ...fixture("props").chat_template_caps, supports_reasoning_effort: undefined },
+      },
+    },
+  })
+  assert.equal(discovery.models[0].reasoning, false)
+  const models = seatsOf(discovery)
+  assert.deepEqual(models[`${MODEL}__chat`].variants, {})
+  assert.equal(models[`${MODEL}__chat`].reasoning, false)
 })
 
 test("引擎明确声明不支持 reasoning → reasoning=false，但 provenance 记得是引擎说的", async () => {
@@ -367,9 +430,33 @@ test("引擎明确声明不支持 reasoning → reasoning=false，但 provenance
   assert.equal(result.models[0]._provenance.reasoning, "llamacpp-props")
 })
 
-// —— Prometheus 文本（P1-2）——
+// —— 视觉与视频 ——
 
-test("Prometheus 文本：只取白名单，值是数字", () => {
+test("modalities.video=false → 输入不含 video；video=true 才加", async () => {
+  const off = seatsOf(await probe(realRoutes()))
+  assert.deepEqual(off[`${MODEL}__chat`].modalities.input, ["text", "image"])
+  assert.equal(off[`${MODEL}__chat`].capabilities.input.video, false)
+
+  const on = seatsOf(
+    await probe({
+      ...realRoutes(),
+      "/props": { body: { ...fixture("props"), modalities: { vision: true, video: true } } },
+    }),
+  )
+  assert.deepEqual(on[`${MODEL}__chat`].modalities.input, ["text", "image", "video"])
+})
+
+test("清单里的 architecture 只贡献 image，不贡献 video", () => {
+  const parsed = openaiSource.endpoints[0].parse({
+    data: [{ id: "x", architecture: { input_modalities: ["text", "image", "video"] } }],
+  })
+  assert.equal(parsed.models[0].image, true)
+  assert.equal("video" in parsed.models[0], false, "视频只认 /props 明写 true")
+})
+
+// —— /metrics：JSON 与 Prometheus 文本两种形状 ——
+
+test("/metrics 文本：白名单 gauge + label 里的 quant/kv/expert 都能解析", () => {
   const parsed = parsePrometheus(fixture("prometheus.txt"))
   assert.deepEqual(parsed, {
     "llamacpp:kv_cache_usage_ratio": 0.31,
@@ -378,21 +465,25 @@ test("Prometheus 文本：只取白名单，值是数字", () => {
     "vllm:num_requests_running": 3,
     process_resident_memory_bytes: 1234500000,
   })
-  // 不在白名单里的（llamacpp:requests_processing / some_other_metric）一个都不许进来
-  assert.equal("llamacpp:requests_processing" in parsed, false)
+  assert.equal("llamacpp:requests_processing" in parsed, false, "不在白名单里的一个都不许进来")
   assert.equal(Object.keys(parsed).length, WHITELIST.length)
 
-  const contribution = prometheusSource.parse(fixture("prometheus.txt"), {})
-  assert.deepEqual(contribution.info.metrics, parsed)
+  const labels = parseLabels(fixture("prometheus.txt"))
+  assert.equal(labels.quant, "NVFP4")
+  assert.equal(labels.kv, "nvfp4")
+  assert.equal(labels.expert_slots, 5682)
+  assert.equal(labels.expert_total, 10240)
+  assert.equal(labels.batch_slots, 1)
 })
 
-test("Prometheus 文本：没有白名单键 → 贡献空对象（等于没探到），不报错", () => {
+test("/metrics 文本：没有可解析的东西 → 贡献空对象（等于没探到），不报错", () => {
   const text = "# HELP foo bar\nfoo_metric 1\nbar_metric{a=\"b\"} 2\n"
   assert.deepEqual(parsePrometheus(text), {})
-  assert.deepEqual(prometheusSource.parse(text, {}), {})
+  assert.deepEqual(parseLabels(text), {})
+  assert.deepEqual(metricsSource.endpoints[0].parse(text, { text }), {})
 })
 
-test("Prometheus 文本：格式错乱不抛，坏行跳过", () => {
+test("/metrics 文本：格式错乱不抛，坏行跳过", () => {
   const text = [
     "这不是指标",
     ":::",
@@ -404,72 +495,90 @@ test("Prometheus 文本：格式错乱不抛，坏行跳过", () => {
     "vllm:num_requests_running 3",
   ].join("\n")
   assert.deepEqual(parsePrometheus(text), { "vllm:num_requests_running": 3 })
+  assert.deepEqual(parseLabels(text), {})
   assert.deepEqual(parsePrometheus(""), {})
   assert.deepEqual(parsePrometheus(undefined), {})
 })
 
-test("/metrics 是 Prometheus 文本时，能力口不会误判、指标进 discovery.metrics", async () => {
+test("/metrics 文本：discovery 里也能拿到 quant / kv / expert（label 是唯一来源）", async () => {
   const result = await probe({
     ...realRoutes(),
     "/metrics": { raw: fixture("prometheus.txt") },
   })
-  assert.equal(result.ok, true)
-  assert.equal(result.models[0].context, 262144, "上下文仍来自清单/其它口")
-  assert.equal(result.models[0].quant, "", "文本口不报量化，不许编")
+  const model = result.models[0]
+  assert.equal(model.context, 262144, "文本口没报上下文，上下文仍来自清单/其它口")
+  assert.equal(model.quant, "NVFP4")
+  assert.equal(model.kv, "nvfp4")
+  assert.equal(model._provenance.quant, "metrics")
+  assert.equal(result.engine.quant, "NVFP4")
+  assert.equal(result.engine.expertSlots, 5682)
+  assert.equal(result.engine.expertTotal, 10240)
   assert.equal(result.metrics["llamacpp:kv_cache_usage_ratio"], 0.31)
-  // /metrics 是纯补充口：文本形状不产生 errors
+  assert.equal(result.errors.some((line) => line.includes("/metrics")), false, "/metrics 是纯补充口")
+})
+
+test("/metrics JSON：quant / kv / expert / 上下文都能解析", async () => {
+  const result = await probe(realRoutes())
+  const model = result.models[0]
+  assert.equal(model.quant, "NVFP4")
+  assert.equal(model.kv, "nvfp4")
+  assert.equal(model._provenance.quant, "metrics")
+  assert.equal(result.engine.quant, "NVFP4")
+  assert.equal(result.engine.expertSlots, 5682)
+  assert.equal(result.engine.expertTotal, 10240)
+  assert.equal(result.engine.logitBias, 248320)
+  assert.equal(result.engine.batchSlots, 1)
+  assert.equal(result.engine.spec, 8)
+  assert.equal(result.engine.mtpMax, 8)
+  assert.equal(result.engine.elasticKvCeiling, 262144)
+  assert.equal(result.engine.vramFreeMib, 864)
+})
+
+test("/metrics 是 JSON 但没有 engine 块 → 贡献空对象，不报错", async () => {
+  const result = await probe({
+    ...realRoutes(),
+    "/metrics": { body: { live: { state: "idle" } } },
+  })
+  assert.equal(result.ok, true)
+  assert.equal(result.engine, null)
+  assert.equal(result.models[0].quant, "")
   assert.equal(result.errors.some((line) => line.includes("/metrics")), false)
 })
 
-// —— 空壳来源的 parse（固定夹具，不连真机）——
+// —— 全局事实：方言 / 并发 / 结构化输出 ——
 
-test("lmstudio 清单口 parse：id / 上下文 / 量化 / 状态 / capabilities", () => {
-  const parsed = lmstudioSource.parse(fixture("lmstudio-models"), {})
-  assert.equal(parsed.models.length, 2)
-  const [loaded, idle] = parsed.models
-  assert.equal(loaded.id, "qwen/qwen3-8b")
-  assert.equal(loaded.context, 40960)
-  assert.equal(loaded.quant, "Q4_K_M")
-  assert.equal(loaded.loaded, true)
-  assert.equal(loaded.tools, true)
-  assert.equal(loaded.image, undefined)
-  assert.equal(idle.loaded, false)
-  assert.equal(idle.image, true)
-  assert.equal(idle.context, 131072)
-  // 空响应 / 坏形状都不抛
-  assert.deepEqual(lmstudioSource.parse({}, {}).models, [])
-  assert.deepEqual(lmstudioSource.parse({ data: [{ nope: 1 }] }, {}).models, [])
+test("/v1/status：dialects / 并发 / 结构化输出 / last_timings 都进 discovery", async () => {
+  const result = await probe(realRoutes())
+  assert.deepEqual(result.dialects, ["/v1/chat/completions", "/v1/messages", "/v1/responses"])
+  assert.equal(result.maxConcurrency, 1)
+  assert.deepEqual(result.structuredOutput, { formats: ["json_object", "json_schema"], constrainedDecoding: true })
+  assert.deepEqual(result.seats, { chat: true, messages: true, responses: true })
 })
 
-test("ollama 清单口 parse：name / parameter_size / quantization_level", () => {
-  const tags = ollamaSources.find((source) => source.id === "ollama-tags")
-  const parsed = tags.parse(fixture("ollama-tags"), {})
-  assert.deepEqual(
-    parsed.models.map((model) => model.id),
-    ["qwen4:35b", "llama3.2:3b"],
-  )
-  assert.equal(parsed.models[0].quant, "Q4_K_M")
-  assert.equal(parsed.models[0].parameters, "35B")
-  assert.deepEqual(tags.parse({}, {}).models, [])
+test("没有 /v1/status（llama.cpp）：其余口照常出模型，只是没有方言/结构化输出", async () => {
+  const result = await probe({
+    "/v1/models": { body: fixture("models") },
+    "/props": { body: fixture("props") },
+    "/health": { body: fixture("health") },
+  })
+  assert.equal(result.ok, true)
+  assert.equal(result.dialects, null)
+  assert.equal(result.structuredOutput, null)
+  assert.deepEqual(result.seats, { chat: true, messages: true, responses: true }, "引擎不说就按三种都支持")
+  assert.equal(result.maxConcurrency, 1, "/props total_slots 顶上")
+  assert.equal(result.models[0].context, 262144)
+  assert.equal(result.models[0].tools, true)
 })
 
-test("ollama /api/ps：只有一个驻留模型才报，多个就当没探到", () => {
-  const ps = ollamaSources.find((source) => source.id === "ollama-ps")
-  const single = ps.parse(fixture("ollama-ps"), {})
-  assert.equal(single.model, "qwen4:35b")
-  assert.equal(single.facts.loaded, true)
-  assert.equal(single.facts.context, 32768)
-
-  const two = { models: [fixture("ollama-ps").models[0], { ...fixture("ollama-ps").models[0], name: "other:1b" }] }
-  assert.deepEqual(ps.parse(two, {}), {}, "多模型驻留时无从对应，不挂能力")
-  assert.deepEqual(ps.parse({ models: [] }, {}), {})
-})
+// —— openai 清单口 parse ——
 
 test("openai 清单口 parse：meta.n_ctx / max_model_len / max_context_length 都认", () => {
-  assert.equal(openaiSource.parse(fixture("models"), {}).models[0].context, 262144)
-  const vllm = { data: [{ id: "qwen-vllm", max_model_len: 32768 }] }
-  assert.equal(openaiSource.parse(vllm, {}).models[0].context, 32768)
-  const lms = { data: [{ id: "qwen-lms", max_context_length: 8192 }] }
-  assert.equal(openaiSource.parse(lms, {}).models[0].context, 8192)
-  assert.deepEqual(openaiSource.parse({}, {}).models, [])
+  const parse = openaiSource.endpoints[0].parse
+  assert.equal(parse(fixture("models")).models[0].context, 262144)
+  assert.equal(parse({ data: [{ id: "qwen-vllm", max_model_len: 32768 }] }).models[0].context, 32768)
+  assert.equal(parse({ data: [{ id: "qwen-lms", max_context_length: 8192 }] }).models[0].context, 8192)
+  assert.deepEqual(parse({}).models, [])
+  // 加载态：status.value / asleep 两处都认
+  assert.equal(parse({ data: [{ id: "a", status: { value: "loaded" } }] }).models[0].loaded, true)
+  assert.equal(parse({ data: [{ id: "a", asleep: true }] }).models[0].loaded, false)
 })

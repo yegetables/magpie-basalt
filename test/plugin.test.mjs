@@ -161,7 +161,7 @@ test("baseUrl 带 /v1 或尾斜杠都不会拼成 /v1/v1", async () => {
   }
 })
 
-test("n_predict 有正数时用引擎的值，-1 才回落到 option", async () => {
+test("n_predict 有正数时用它，但 options.outputTokens 是上界；context 取最小值", async () => {
   const engine = await fakeEngine({
     ...realRoutes(),
     "/props": {
@@ -172,17 +172,21 @@ test("n_predict 有正数时用引擎的值，-1 才回落到 option", async () 
     },
   })
   try {
-    const models = await plugin({ baseUrl: engine.base, outputTokens: 999 }).provider.models({ id: "basalt" }, {})
-    assert.equal(models[CHAT].limit.output, 4096)
-    // v10 起 context 的优先级是「清单字段 > /props」（engine/index.mjs 的 SOURCE_ORDER）：
-    // 清单里 meta.n_ctx=262144 时以它为准。/props 的 n_ctx 只在清单没报时上场（见 engine.test.mjs 的逐级用例）。
-    assert.equal(models[CHAT].limit.context, 262144)
+    const roomy = await plugin({ baseUrl: engine.base, outputTokens: 16384 }).provider.models({ id: "basalt" }, {})
+    assert.equal(roomy[CHAT].limit.output, 4096, "outputTokens 比引擎报的大 → 用引擎的 4096")
+    // v11 起 context = 所有来源里最小的那个：清单 meta.n_ctx=262144 与 /props n_ctx=8192 打架 → 8192（min 胜）
+    assert.equal(roomy[CHAT].limit.context, 8192)
+    assert.equal(roomy[CHAT]._provenance.context, "llamacpp-props")
+
+    // outputTokens 写得比引擎小 → 它就是上界（limit.output = min(n_predict, outputTokens, context)）
+    const tight = await plugin({ baseUrl: engine.base, outputTokens: 999 }).provider.models({ id: "basalt" }, {})
+    assert.equal(tight[CHAT].limit.output, 999)
   } finally {
     await engine.close()
   }
 })
 
-test("清单没报上下文时，/props 的 n_ctx 顶上（优先级第二级）", async () => {
+test("清单没报上下文时，/props 的 n_ctx 顶上（min 链里只剩它）", async () => {
   const engine = await fakeEngine({
     ...realRoutes(),
     "/v1/models": { body: { ...fixture("models"), data: [{ ...fixture("models").data[0], meta: undefined }] } },
@@ -194,7 +198,7 @@ test("清单没报上下文时，/props 的 n_ctx 顶上（优先级第二级）
     },
   })
   try {
-    const models = await plugin({ baseUrl: engine.base, outputTokens: 999 }).provider.models({ id: "basalt" }, {})
+    const models = await plugin({ baseUrl: engine.base, outputTokens: 16384 }).provider.models({ id: "basalt" }, {})
     assert.equal(models[CHAT].limit.context, 8192)
     assert.equal(models[CHAT].limit.output, 4096)
     assert.equal(models[CHAT]._provenance.context, "llamacpp-props")
@@ -803,7 +807,11 @@ test("/metrics 404 或不是 JSON 时静默跳过，不影响其它口", async (
       assert.ok(chat, `${shape.name}：模型照出`)
       assert.equal(chat.limit.context, 262144, `${shape.name}：context 仍来自 status`)
       assert.equal(chat.name, MODEL, `${shape.name}：显示名就是引擎 alias`)
-      assert.equal(logs.filter((entry) => /logit_bias/.test(entry.message)).length, 0, `${shape.name}：不记空能力`)
+      assert.equal(
+        logs.filter((entry) => /logit_bias/.test(entry.message)).length,
+        0,
+        `${shape.name}：不记空能力`,
+      )
     } finally {
       await engine.close()
     }
@@ -1416,7 +1424,7 @@ test("usage：对着真实 /metrics 全文（含 hardware 与 experts_map）解�
 })
 
 // ————————————————————————————————————————————————————————————————
-// v10：provenance（每个数字哪来的）+ reasoning 只跟引擎
+// v11：provenance（每个数字哪来的）+ reasoning 先读引擎枚举 + 三行日志
 // ————————————————————————————————————————————————————————————————
 
 test("provenance 日志：context=…(来源 …) output=…(默认) quant=…(来源 …)", async () => {
@@ -1428,14 +1436,14 @@ test("provenance 日志：context=…(来源 …) output=…(默认) quant=…(�
     const models = await plugin({ baseUrl: engine.base }).provider.models({ id: "basalt" }, {})
     const line = lines.find((entry) => entry.includes(`${MODEL} context=`))
     assert.ok(line, `要有一行 provenance 日志：${JSON.stringify(lines.filter((l) => l.includes(MODEL)))}`)
-    // 真实 fixtures：上下文来自清单 meta.n_ctx，输出是默认值（n_predict=-1），量化来自 /metrics
-    assert.match(line, /context=262144\(来源 \/v1\/models\)/)
+    // 真实 fixtures：所有口都报 262144，打平 → provenance 记 /props；输出是默认值（n_predict=-1）
+    assert.match(line, /context=262144\(来源 \/props\)/)
     assert.match(line, /output=16384\(默认\)/)
     assert.match(line, /quant=NVFP4\(来源 \/metrics\)/)
     // 模型条目自己也带 _provenance（下划线开头，magpie 当噪声忽略，测试与日志能读）
-    assert.equal(models[CHAT]._provenance.context, "openai-models")
+    assert.equal(models[CHAT]._provenance.context, "llamacpp-props")
     assert.equal(models[CHAT]._provenance.output, "default")
-    assert.equal(models[CHAT]._provenance.quant, "basalt-metrics")
+    assert.equal(models[CHAT]._provenance.quant, "metrics")
     assert.equal(models[CHAT].limit.context, 262144)
     assert.equal(models[CHAT].limit.output, 16384)
   } finally {
