@@ -17,7 +17,7 @@ import { fetchJson } from "../lib/probe.mjs"
 
 const fixture = (name) => JSON.parse(readFileSync(new URL(`./fixtures/${name}.json`, import.meta.url), "utf8"))
 
-/** 一个假引擎：routes 是 path → {status, body} 或 (req) => {status, body}。 */
+/** 一个假引擎：routes 是 path → {status, body} / {raw} / (req) => {status, body}。 */
 async function fakeEngine(routes) {
   const server = createServer((req, res) => {
     const path = String(req.url || "").split("?")[0]
@@ -28,6 +28,12 @@ async function fakeEngine(routes) {
       return
     }
     const answer = typeof route === "function" ? route(req) : route
+    // raw：原样吐一段文本（例如 /metrics 返回 Prometheus 格式）
+    if (typeof answer.raw === "string") {
+      res.writeHead(answer.status ?? 200, { "content-type": "text/plain; charset=utf-8" })
+      res.end(answer.raw)
+      return
+    }
     res.writeHead(answer.status ?? 200, { "content-type": "application/json" })
     res.end(JSON.stringify(answer.body ?? {}))
   })
@@ -44,30 +50,40 @@ const realRoutes = () => ({
   "/props": { body: fixture("props") },
   "/v1/status": { body: fixture("status") },
   "/health": { body: fixture("health") },
+  "/metrics": { body: fixture("metrics") },
 })
 
-function plugin(options, { directory } = {}) {
+function plugin(options, { directory, client } = {}) {
+  // 默认给一个临时配置目录：不然缓存会落到 ~/.config/magpie（用户真实 magpie 的配置目录），
+  // 单测就不该往那里写文件。
+  const dir = directory ?? mkdtempSync(join(tmpdir(), "basalt-cfg-"))
   return createBasaltPlugin(
-    { directory: directory ?? "", magpie: { option: () => undefined } },
+    { directory: dir, client, magpie: { option: () => undefined } },
     { refreshSeconds: 0, ...options },
   )
 }
 
 const noop = () => {}
 
+// 座位 key 一律用算出来的常量，不在断言里写死字面量：
+// 这样断言与「key = <modelId>__<seat>」的规则同源，改了命名规则也不会两处打架。
+const keyOf = (id, seat) => `${id}__${seat}`
+const MODEL = "qwen4-35b-a3b"
+const CHAT = keyOf(MODEL, "chat")
+const MESSAGES = keyOf(MODEL, "messages")
+const RESPONSES = keyOf(MODEL, "responses")
+
 test("真引擎 fixtures：三个座位、元数据全部来自引擎", async () => {
   const engine = await fakeEngine(realRoutes())
   try {
     const hooks = plugin({ baseUrl: engine.base })
     const models = await hooks.provider.models({ id: "basalt" }, {})
-    assert.deepEqual(Object.keys(models).sort(), [
-      "qwen4-35b-a3b",
-      "qwen4-35b-a3b__messages",
-      "qwen4-35b-a3b__responses",
-    ])
+    assert.deepEqual(Object.keys(models).sort(), [CHAT, MESSAGES, RESPONSES].sort())
 
-    const chat = models["qwen4-35b-a3b"]
-    assert.equal(chat.name, "qwen4-35b-a3b · Chat（本地）")
+    const chat = models[CHAT]
+    // 显示名带引擎报的量化（/metrics engine.quant）
+    assert.equal(chat.name, "qwen4-35b-a3b · Chat（本地 NVFP4）")
+    // 发给引擎的 model 字段永远不带座位后缀
     assert.equal(chat.api.id, "qwen4-35b-a3b")
     assert.equal(chat.api.npm, "@ai-sdk/openai-compatible")
     assert.equal(chat.api.url, `${engine.base}/v1`)
@@ -88,10 +104,30 @@ test("真引擎 fixtures：三个座位、元数据全部来自引擎", async ()
     })
     assert.equal(chat.free, true)
 
-    assert.equal(models["qwen4-35b-a3b__messages"].api.npm, "@ai-sdk/anthropic")
-    assert.equal(models["qwen4-35b-a3b__messages"].name, "qwen4-35b-a3b · Messages（本地）")
-    assert.equal(models["qwen4-35b-a3b__responses"].api.npm, "@ai-sdk/openai")
-    assert.equal(models["qwen4-35b-a3b__responses"].name, "qwen4-35b-a3b · Responses（本地）")
+    const messages = models[MESSAGES]
+    assert.equal(messages.api.npm, "@ai-sdk/anthropic")
+    assert.equal(messages.name, "qwen4-35b-a3b · Messages（本地 NVFP4）")
+    assert.equal(messages.api.id, "qwen4-35b-a3b")
+    const responses = models[RESPONSES]
+    assert.equal(responses.api.npm, "@ai-sdk/openai")
+    assert.equal(responses.name, "qwen4-35b-a3b · Responses（本地 NVFP4）")
+    assert.equal(responses.api.id, "qwen4-35b-a3b")
+  } finally {
+    await engine.close()
+  }
+})
+
+test("三个座位都带后缀，不会被 magpie 的云端目录按模型名匹配到价格", async () => {
+  const engine = await fakeEngine(realRoutes())
+  try {
+    const models = await plugin({ baseUrl: engine.base }).provider.models({ id: "basalt" }, {})
+    for (const [key, model] of Object.entries(models)) {
+      assert.match(key, /__(chat|messages|responses)$/, `${key} 必须带座位后缀`)
+      assert.equal(model.id, key)
+      assert.ok(!model.api.id.includes("__"), `发给引擎的 api.id 不能带后缀：${model.api.id}`)
+      // 后缀不是模型名的一部分：显示名里只出现引擎报的真名
+      assert.ok(model.name.startsWith(`${model.api.id} · `), model.name)
+    }
   } finally {
     await engine.close()
   }
@@ -111,8 +147,8 @@ test("baseUrl 带 /v1 或尾斜杠都不会拼成 /v1/v1", async () => {
   try {
     for (const raw of [engine.base, `${engine.base}/`, `${engine.base}/v1`, `${engine.base}/v1/`]) {
       const models = await plugin({ baseUrl: raw }).provider.models({ id: "basalt" }, {})
-      assert.equal(models["qwen4-35b-a3b"].api.url, `${engine.base}/v1`, `baseUrl=${raw}`)
-      assert.equal(models["qwen4-35b-a3b"].limit.context, 262144)
+      assert.equal(models[CHAT].api.url, `${engine.base}/v1`, `baseUrl=${raw}`)
+      assert.equal(models[CHAT].limit.context, 262144)
     }
   } finally {
     await engine.close()
@@ -131,8 +167,8 @@ test("n_predict 有正数时用引擎的值，-1 才回落到 option", async () 
   })
   try {
     const models = await plugin({ baseUrl: engine.base, outputTokens: 999 }).provider.models({ id: "basalt" }, {})
-    assert.equal(models["qwen4-35b-a3b"].limit.output, 4096)
-    assert.equal(models["qwen4-35b-a3b"].limit.context, 8192)
+    assert.equal(models[CHAT].limit.output, 4096)
+    assert.equal(models[CHAT].limit.context, 8192)
   } finally {
     await engine.close()
   }
@@ -145,7 +181,7 @@ test("/props 404：回落到 status → health → models，不报错", async ()
   })
   try {
     const models = await plugin({ baseUrl: engine.base }).provider.models({ id: "basalt" }, {})
-    const chat = models["qwen4-35b-a3b"]
+    const chat = models[CHAT]
     assert.equal(chat.limit.context, 262144, "context 来自 /v1/status context.native")
     assert.deepEqual(chat.modalities.input, ["text", "image"], "image 来自 /health images")
     assert.equal(chat.limit.output, 16384, "没有 n_predict → option")
@@ -157,15 +193,17 @@ test("/props 404：回落到 status → health → models，不报错", async ()
   }
 })
 
-test("四个口都 404 时仍按 /v1/models 的 architecture 出模型", async () => {
+test("五个口都 404 时仍按 /v1/models 的 architecture 出模型", async () => {
   const engine = await fakeEngine({ "/v1/models": { body: fixture("models") } })
   try {
     const models = await plugin({ baseUrl: engine.base }).provider.models({ id: "basalt" }, {})
-    const chat = models["qwen4-35b-a3b"]
+    const chat = models[CHAT]
     assert.equal(chat.limit.context, 262144, "context 来自 meta.n_ctx")
     assert.deepEqual(chat.modalities.input, ["text", "image"])
     assert.ok(!chat.modalities.input.includes("video"))
     assert.equal(chat.limit.output, 16384)
+    // 没有 /metrics 就没有量化信息，括号退回（本地）
+    assert.equal(chat.name, "qwen4-35b-a3b · Chat（本地）")
   } finally {
     await engine.close()
   }
@@ -198,12 +236,8 @@ test("连不上但有缓存：返回上一次成功的模型", async () => {
   }
   // 同一个地址，但引擎已经关了：新进程（新插件实例）也要能读出缓存。
   const cold = await plugin({ baseUrl: base }, { directory }).provider.models({ id: "basalt" }, {})
-  assert.deepEqual(Object.keys(cold).sort(), [
-    "qwen4-35b-a3b",
-    "qwen4-35b-a3b__messages",
-    "qwen4-35b-a3b__responses",
-  ])
-  assert.equal(cold["qwen4-35b-a3b"].limit.context, 262144)
+  assert.deepEqual(Object.keys(cold).sort(), [CHAT, MESSAGES, RESPONSES].sort())
+  assert.equal(cold[CHAT].limit.context, 262144)
 })
 
 test("HTTP 401：判定需要 API key，仍返回缓存", async () => {
@@ -273,7 +307,7 @@ test("dialects 只报 chat：只开 chat 座位", async () => {
   })
   try {
     const models = await plugin({ baseUrl: engine.base }).provider.models({ id: "basalt" }, {})
-    assert.deepEqual(Object.keys(models), ["qwen4-35b-a3b"])
+    assert.deepEqual(Object.keys(models), [CHAT])
   } finally {
     await engine.close()
   }
@@ -286,7 +320,7 @@ test("options.seats 关掉某个座位", async () => {
       baseUrl: engine.base,
       seats: { chat: true, messages: false, responses: false },
     }).provider.models({ id: "basalt" }, {})
-    assert.deepEqual(Object.keys(models), ["qwen4-35b-a3b"])
+    assert.deepEqual(Object.keys(models), [CHAT])
   } finally {
     await engine.close()
   }
@@ -427,10 +461,12 @@ test("多模型：/v1/status 只描述当前加载的模型，不套到别的模
   })
   try {
     const models = await plugin({ baseUrl: engine.base }).provider.models({ id: "basalt" }, {})
-    // status.model / props.model_alias / health.model 都是 qwen4-35b-a3b
-    assert.equal(models["qwen4-35b-a3b"].limit.context, 262144)
-    assert.equal(models["llama-small"].limit.context, 8192, "不能继承已加载模型的上下文")
-    assert.deepEqual(models["llama-small"].modalities.input, ["text"], "也不能继承视觉能力")
+    // status.model / props.model_alias / health.model / metrics.engine.model 都是 qwen4-35b-a3b
+    assert.equal(models[CHAT].limit.context, 262144)
+    assert.equal(models[keyOf("llama-small", "chat")].limit.context, 8192, "不能继承已加载模型的上下文")
+    assert.deepEqual(models[keyOf("llama-small", "chat")].modalities.input, ["text"], "也不能继承视觉能力")
+    // 量化同理：只有引擎说「当前加载的是它」时才写进显示名
+    assert.equal(models[keyOf("llama-small", "chat")].name, "llama-small · Chat（本地）")
   } finally {
     await engine.close()
   }
@@ -445,7 +481,7 @@ test("refresh:true 绕过 TTL，refreshSeconds 内也重新问引擎", async () 
   try {
     const hooks = plugin({ baseUrl: engine.base, refreshSeconds: 3600 })
     const first = await hooks.provider.models({ id: "basalt" }, {})
-    assert.deepEqual(Object.keys(first).sort(), ["qwen4-35b-a3b", "qwen4-35b-a3b__messages", "qwen4-35b-a3b__responses"])
+    assert.deepEqual(Object.keys(first).sort(), [CHAT, MESSAGES, RESPONSES].sort())
 
     // 引擎换了模型，TTL 内不刷新时还是旧的
     modelsBody = {
@@ -453,12 +489,146 @@ test("refresh:true 绕过 TTL，refreshSeconds 内也重新问引擎", async () 
       data: [{ ...fixture("models").data[0], id: "new-model" }],
     }
     const cached = await hooks.provider.models({ id: "basalt" }, {})
-    assert.ok(cached["qwen4-35b-a3b"], "TTL 内应当命中缓存")
+    assert.ok(cached[CHAT], "TTL 内应当命中缓存")
 
     const refreshed = await hooks.provider.models({ id: "basalt" }, { refresh: true })
-    assert.deepEqual(Object.keys(refreshed).sort(), ["new-model", "new-model__messages", "new-model__responses"])
+    assert.deepEqual(
+      Object.keys(refreshed).sort(),
+      [keyOf("new-model", "chat"), keyOf("new-model", "messages"), keyOf("new-model", "responses")].sort(),
+    )
   } finally {
     await engine.close()
+  }
+})
+
+test("/metrics：batch_slots 是并发的第二兜底，quant 进显示名，其余能力进 app.log", async () => {
+  const logs = []
+  const client = {
+    app: {
+      log: async ({ body }) => {
+        logs.push(body)
+        return { data: true }
+      },
+    },
+  }
+  const engine = await fakeEngine(realRoutes())
+  try {
+    const hooks = plugin({ baseUrl: engine.base }, { client })
+    const models = await hooks.provider.models({ id: "basalt" }, {})
+    assert.equal(Object.keys(models).length, 3)
+    // 并发：fixture 的 /v1/status 说 serving=1，/metrics 说 batch_slots=1
+    assert.equal(hooks.auth.maxConcurrency, 1)
+
+    const engineLine = logs.find((entry) => /logit_bias/.test(entry.message))
+    assert.ok(engineLine, "引擎能力要写一条 app.log")
+    assert.equal(engineLine.service, "basalt")
+    assert.equal(engineLine.level, "info")
+    // 词表大小 = 支持 logit_bias；投机窗口 spec / mtp_max；elastic_kv_ceiling
+    assert.match(engineLine.message, /logit_bias=248320（词表大小，支持 logit_bias）/)
+    assert.match(engineLine.message, /spec=8 mtp_max=8（投机解码窗口）/)
+    assert.match(engineLine.message, /elastic_kv_ceiling=262144/)
+    assert.match(engineLine.message, /quant=NVFP4 kv=nvfp4/)
+
+    // 同一份能力只记一条，不随每次列模型刷屏
+    await hooks.provider.models({ id: "basalt" }, { refresh: true })
+    assert.equal(logs.filter((entry) => /logit_bias/.test(entry.message)).length, 1)
+  } finally {
+    await engine.close()
+  }
+})
+
+test("并发兜底顺序：status.serving → metrics.batch_slots → props.total_slots → option", async () => {
+  const cases = [
+    {
+      name: "status 报 3 时用 3",
+      routes: { "/v1/status": { body: { ...fixture("status"), concurrency: { serving: 3 } } } },
+      want: 3,
+    },
+    {
+      name: "status 不报并发 → metrics.batch_slots",
+      routes: {
+        "/v1/status": { body: { ...fixture("status"), concurrency: undefined } },
+        "/metrics": { body: { ...fixture("metrics"), engine: { ...fixture("metrics").engine, batch_slots: 2 } } },
+      },
+      want: 2,
+    },
+    {
+      name: "status 与 metrics 都不报 → props.total_slots",
+      routes: {
+        "/v1/status": { body: { ...fixture("status"), concurrency: undefined } },
+        "/metrics": { status: 404, body: { error: "not found" } },
+        "/props": { body: { ...fixture("props"), total_slots: 4 } },
+      },
+      want: 4,
+    },
+    {
+      name: "三个口都不报 → options.maxConcurrency",
+      routes: {
+        "/v1/status": { body: { ...fixture("status"), concurrency: undefined } },
+        "/metrics": { status: 404, body: { error: "not found" } },
+        "/props": { body: { ...fixture("props"), total_slots: 0 } },
+      },
+      options: { maxConcurrency: 5 },
+      want: 5,
+    },
+    {
+      name: "全都没有 → 1",
+      routes: {
+        "/v1/status": { body: { ...fixture("status"), concurrency: undefined } },
+        "/metrics": { status: 404, body: { error: "not found" } },
+        "/props": { body: { ...fixture("props"), total_slots: 0 } },
+      },
+      want: 1,
+    },
+  ]
+  for (const item of cases) {
+    const engine = await fakeEngine({ ...realRoutes(), ...item.routes })
+    try {
+      const hooks = plugin({ baseUrl: engine.base, ...(item.options || {}) })
+      await hooks.provider.models({ id: "basalt" }, {})
+      assert.equal(hooks.auth.maxConcurrency, item.want, item.name)
+    } finally {
+      await engine.close()
+    }
+  }
+})
+
+test("context 的第五兜底是 /metrics engine.max_context", async () => {
+  const engine = await fakeEngine({
+    "/v1/models": { body: { ...fixture("models"), data: [{ ...fixture("models").data[0], meta: undefined }] } },
+    "/props": { status: 404, body: { error: "not found" } },
+    "/v1/status": { body: { ...fixture("status"), context: undefined } },
+    "/health": { body: { ...fixture("health"), max_context: undefined } },
+    "/metrics": { body: { ...fixture("metrics"), engine: { ...fixture("metrics").engine, max_context: 131072 } } },
+  })
+  try {
+    const models = await plugin({ baseUrl: engine.base }).provider.models({ id: "basalt" }, {})
+    assert.equal(models[CHAT].limit.context, 131072)
+  } finally {
+    await engine.close()
+  }
+})
+
+test("/metrics 404 或不是 JSON 时静默跳过，不影响其它口", async () => {
+  const shapes = [
+    { name: "404", route: { status: 404, body: { error: "not found" } } },
+    { name: "非 JSON（Prometheus 文本）", route: { raw: "# HELP engine_info ...\nengine_info{model=\"qwen4-35b-a3b\"} 1\n" } },
+    { name: "JSON 但没有 engine 块", route: { body: { live: { state: "idle" } } } },
+  ]
+  for (const shape of shapes) {
+    const engine = await fakeEngine({ ...realRoutes(), "/metrics": shape.route })
+    try {
+      const logs = []
+      const hooks = plugin({ baseUrl: engine.base }, { client: { app: { log: async ({ body }) => void logs.push(body) } } })
+      const models = await hooks.provider.models({ id: "basalt" }, {})
+      const chat = models[CHAT]
+      assert.ok(chat, `${shape.name}：模型照出`)
+      assert.equal(chat.limit.context, 262144, `${shape.name}：context 仍来自 status`)
+      assert.equal(chat.name, "qwen4-35b-a3b · Chat（本地）", `${shape.name}：没有量化就退回（本地）`)
+      assert.equal(logs.filter((entry) => /logit_bias/.test(entry.message)).length, 0, `${shape.name}：不记空能力`)
+    } finally {
+      await engine.close()
+    }
   }
 })
 

@@ -1,6 +1,6 @@
 {
   "name": "magpie-basalt",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "任意本地推理引擎（llama.cpp / Basalt 兼容口）的 Magpie 插件：自动发现模型与能力，把 Chat / Messages / Responses 三个座位注册成供应商 basalt",
   "type": "module",
   "main": "./index.mjs",
@@ -64,7 +64,8 @@
         "max"
       ],
       "refreshSeconds": 60,
-      "modelFilter": ""
+      "modelFilter": "",
+      "maxConcurrency": 0
     }
   }
 }

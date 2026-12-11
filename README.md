@@ -4,7 +4,7 @@
 然后把 Chat / Messages / Responses 三个协议座位注册成供应商 `basalt`。
 
 - 跨机也能用：引擎跑在另一台机器上（例如 `http://192.168.6.21:8081`），插件在 magpie 容器里只发 HTTP。
-- 元数据全部来自引擎真实响应（`/props` → `/v1/status` → `/health` → `/v1/models`），不写死模型名、不写死模态。
+- 元数据全部来自引擎真实响应（`/props` → `/v1/status` → `/health` → `/v1/models` → `/metrics`），不写死模型名、不写死模态。
 - 免密钥引擎可以不带 key；将来要 key 时填 `apiKey` 即可。
 - 本地跑 = 零成本：所有模型 `cost` 全 0、`free: true`。
 - 不拥有任何进程：没有 `strata launch`、没有 CLI 探测、没有端口扫描。
@@ -39,7 +39,8 @@ GUI 里也可以：设置 › Plugins › 本地模型 › 填 baseUrl（写进 
   "seats": { "chat": true, "messages": true, "responses": true },
   "reasoningLevels": ["none", "low", "medium", "high", "max"],
   "refreshSeconds": 60,               // 模型清单缓存时长；0 = 每次列模型都问引擎
-  "modelFilter": ""                   // 逗号分隔的子串白名单，空 = 全部
+  "modelFilter": "",                  // 逗号分隔的子串白名单，空 = 全部
+  "maxConcurrency": 0                 // 0 = 自动（用引擎报的槽位）；正数 = 钉死
 }
 ```
 
@@ -47,31 +48,95 @@ GUI 里也可以：设置 › Plugins › 本地模型 › 填 baseUrl（写进 
 
 ## 模型座位
 
-每个被发现到的模型 × 每个开启的座位 = 一个条目：
+每个被发现到的模型 × 每个开启的座位 = 一个条目，**三个座位一律带后缀**：
 
 | key | 协议 | 引擎路径 |
 |---|---|---|
-| `<modelId>` | `@ai-sdk/openai-compatible` | `/v1/chat/completions` |
+| `<modelId>__chat` | `@ai-sdk/openai-compatible` | `/v1/chat/completions` |
 | `<modelId>__responses` | `@ai-sdk/openai` | `/v1/responses` |
 | `<modelId>__messages` | `@ai-sdk/anthropic` | `/v1/messages` |
 
-显示名是 `${modelId} · Chat（本地）` 这样，`modelId` 永远是引擎报的真值。
+`id`（magpie 里看到的模型 key）就是带后缀的那个；发给引擎的 `model` 字段永远是**不带后缀**的 `<modelId>`。
+
+后缀不是装饰：magpie 会拿**模型 key** 去匹配它自己的云端模型目录（models.dev）里的同名条目。
+不带后缀的 key（例如 `qwen4-35b-a3b`）会正好命中目录里同名的云端模型，于是本地免费模型被按云端价格计价
+（实测只有 chat 座位被污染成 `0.00000006 / 0.00000036`，另两个座位因为带后缀躲过了）。
+三个座位一视同仁带后缀之后，`magpie model price basalt/<modelId>__chat` 回报的就是 `$0/$0`，不再需要手工 `magpie model price` 压价。
+
+显示名是 `${modelId} · Chat（本地 NVFP4）` 这样：`modelId` 永远是引擎报的真值，
+括号里的量化/kv 来自 `/metrics`（拿不到就只写「本地」）。
 座位开不开由 `/v1/status` 的 `dialects` 决定（引擎不说就三个全开），再与 `options.seats` 求交。
 
 ## 元数据怎么来的
 
 | 字段 | 取值顺序 |
 |---|---|
-| `limit.context` | `/props` `default_generation_settings.n_ctx` → `/v1/status` `context.native` → `/health` `max_context` → `/v1/models` `meta.n_ctx` → `options.contextTokens` |
+| `limit.context` | `/props` `default_generation_settings.n_ctx` → `/v1/status` `context.native` → `/health` `max_context` → `/v1/models` `meta.n_ctx` → `/metrics` `engine.max_context` → `options.contextTokens` |
 | `limit.output` | `/props` `params.n_predict`（`-1` = 不限，用 `options.outputTokens`） |
+| 并发上限 | `/v1/status` `concurrency.serving` → `/metrics` `engine.batch_slots` → `/props` `total_slots` → `options.maxConcurrency` → `1` |
+| 显示名括号 | `/metrics` `engine.quant`（+ `engine.kv`，与 quant 不同名时才并上）→ 拿不到就是「本地」 |
 | `image` | `/props` `modalities.vision` → `/health` `images` → `/v1/models` `architecture.input_modalities` |
 | `video` | 只有 `/props` `modalities.video === true` 才加，其它口没有这项 |
 | `tool_call` | `/props` `chat_template_caps.supports_tool_calls`（拿不到按 true） |
 | `reasoning` + `variants` | `/props` `chat_template_caps.supports_reasoning_effort`（拿不到按 false，`variants` 随之为空） |
 | `cost` / `free` | 固定全 0 / `true` |
 
-`/props`、`/v1/status`、`/health` 描述的都是「当前加载的那个模型」：只有当它的模型名对得上模型 id（或引擎只报一个模型）时才采用，
-不会把 A 模型的能力安到 B 模型头上。
+`/props`、`/v1/status`、`/health`、`/metrics` 描述的都是「当前加载的那个模型」：只有当它的模型名对得上模型 id
+（或引擎只报一个模型）时才采用，不会把 A 模型的能力安到 B 模型头上。
+
+`/metrics` 是纯补充口：404、返回 Prometheus 文本、或 JSON 里没有 `engine` 块，都**静默跳过**，
+不写进降级日志，也不影响其它口。
+
+## 引擎有、magpie 模型形状里没字段的能力
+
+magpie 的模型条目只有 `limit` / `modalities` / `reasoning` / `tool_call` / `cost` 这些槽位，
+下面这些能力引擎报得出来、但模型形状里没地方放。插件不往条目里塞自定义键（那是噪声），
+而是在发现模型时往 `app.log` 写**一条**汇总（`magpie log -n` 可见，`plugin [info]: [basalt] 引擎 …`），
+其余信息留在这张表里备查：
+
+| 能力 | 来源口 | 插件怎么处理 |
+|---|---|---|
+| `structured_output.formats` | `/v1/status` `structured_output.formats` + `constrained_decoding` | 写进日志（「结构化输出：json_object/json_schema（引擎侧约束解码）」），不映射字段 |
+| `supports_parallel_tool_calls` | `/props` `chat_template_caps` | 只用 `supports_tool_calls` 决定 `tool_call`；并行调用不做声明 |
+| `supports_system_role` | `/props` `chat_template_caps` | 不声明（magpie 模型形状无此字段），照常把 system 消息发给引擎 |
+| `supports_preserve_reasoning` | `/props` `chat_template_caps` | 不声明；跨轮保留思考由引擎自己决定 |
+| `basalt.capabilities` | `/props` `basalt.capabilities`（如 `answer_now`/`logprobs`/`documents`） | 不声明，只当作引擎自述 |
+| `logit_bias` | `/metrics` `engine.logit_bias`（= 词表大小，报得出来就说明引擎收 `logit_bias`） | 写进日志；不映射字段 |
+| `spec` / `mtp_max` | `/metrics` `engine.spec`、`engine.mtp_max` | 投机解码窗口，写进日志 |
+| `elastic_kv_ceiling` | `/metrics` `engine.elastic_kv_ceiling` | 写进日志（与 `context.native` 区分：这是 KV 的弹性上限） |
+| `quant` / `kv` | `/metrics` `engine.quant`、`engine.kv` | 唯一进了模型条目的：写进显示名括号 |
+| `api_key: false` | `/health` `api_key` | 不声明；插件对免密钥引擎本来就不发认证头 |
+| `engine.batch_slots` | `/metrics` `engine.batch_slots` | 并发的第二兜底（见上表） |
+
+日志里那一条长这样（Basalt 0.7.2 + Qwen4-35B-A3B NVFP4 实测）：
+
+```
+[basalt] 引擎 0.7.2 能力：quant=NVFP4 kv=nvfp4 logit_bias=248320（词表大小，支持 logit_bias）
+         spec=8 mtp_max=8（投机解码窗口） elastic_kv_ceiling=262144 batch_slots=1 expert_slots=5682/10240
+```
+
+## 推理档位（reasoning）实测对照
+
+插件对外声明 `none/low/medium/high/max`（`options.reasoningLevels`）。magpie 会额外认 `ultra`
+（部分客户端/视图会把它列出来），并在**交给插件之前**把它归一成 `max`——
+所以插件不参与档位映射，也不该在 `fetch` 里自己改档位。
+
+实测（Basalt 0.7.2，`qwen4-35b-a3b`，同一条 prompt）：
+
+| 请求档位 | 直连引擎 `:8081` | 经 magpie 到插件 `fetch` 的 body | 说明 |
+|---|---|---|---|
+| `none` | 200，`reasoning_tokens=0` | `none` | 不思考 |
+| `low` | 200，思考 | `low` | |
+| `medium` | 200，思考 | `medium` | |
+| `high` | 200，思考 | `high` | |
+| `max` | 200，思考 | `max` | 引擎的顶格 |
+| `ultra` | **400** `unknown reasoning effort 'ultra': use none, low, medium, high or max` | **`max`**，200 | magpie 归一，插件收到的是 `max` |
+| `minimal` | 200，`reasoning_tokens=0`（引擎当成 `none`） | `low` | magpie 取声明档位里最近的 `low` |
+| `xhigh` | 200，思考（比 `high` 更长） | `max` | magpie 取声明档位里最近的 `max` |
+
+结论：`ultra` 由 magpie 归一成 `max` 后才到插件，`minimal`/`xhigh` 也一样被 fit 到插件声明的档位里，
+插件**不需要**任何 `ultra → max` 的兜底代码。上表「经 magpie」一列是用假引擎（`scripts/fake-engine.mjs`
+加 `FAKE_ENGINE_LOG_BODY`）把插件 `fetch` 收到的 body 原样落盘读出来的，不是推断。
 
 ## 引擎不可达时
 
@@ -86,10 +151,13 @@ GUI 里也可以：设置 › Plugins › 本地模型 › 填 baseUrl（写进 
 ## 自测
 
 ```sh
-node --test test/          # 离线单测：fixtures 是真实 Basalt 响应
+node --test test/          # 离线单测：fixtures 是真实 Basalt 响应（含 /metrics）
 node scripts/live.mjs http://192.168.6.21:8081    # 直接对真引擎跑一遍钩子
 scripts/verify-sandbox.sh  # 在隔离沙箱里装一遍 + 过验收（不碰生产 magpie）
 ```
+
+`scripts/fake-engine.mjs` 也可以单独跑：`FAKE_ENGINE_LOG_BODY=/tmp/bodies.jsonl node scripts/fake-engine.mjs 8099`
+会把每个 POST 的 body 追加进文件，用来实测 magpie 到底把什么发到了引擎（档位归一、model 字段是否带后缀等）。
 
 ## 许可
 

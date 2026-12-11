@@ -6,7 +6,7 @@
 // 响应形状对着真 Basalt / llama.cpp 抄的；/props 的 n_predict 是 -1，
 // 所以插件应当回落到 options.outputTokens。
 
-import { readFileSync } from "node:fs"
+import { appendFileSync, readFileSync } from "node:fs"
 import { createServer } from "node:http"
 
 const port = Number(process.argv[2] || 8080)
@@ -44,11 +44,17 @@ const server = createServer(async (req, res) => {
     console.log(`${req.method} ${path} ${interesting}`)
   }
   const payload = req.method === "POST" ? await body(req) : {}
+  // FAKE_ENGINE_LOG_BODY=/path/bodies.jsonl：把每个 POST 的 body 原样追加进文件，
+  // 用来实测「magpie 到底把什么发到了引擎」（例如 reasoning 档位是否被归一）。
+  if (req.method === "POST" && process.env.FAKE_ENGINE_LOG_BODY) {
+    appendFileSync(process.env.FAKE_ENGINE_LOG_BODY, `${JSON.stringify({ path, body: payload })}\n`)
+  }
 
   if (req.method === "GET" && path === "/v1/models") return json(res, 200, fixture("models"))
   if (req.method === "GET" && path === "/props") return json(res, 200, fixture("props"))
   if (req.method === "GET" && path === "/v1/status") return json(res, 200, fixture("status"))
   if (req.method === "GET" && path === "/health") return json(res, 200, fixture("health"))
+  if (req.method === "GET" && path === "/metrics") return json(res, 200, fixture("metrics"))
 
   if (req.method === "POST" && path === "/v1/chat/completions") {
     const id = "chatcmpl-fake"
