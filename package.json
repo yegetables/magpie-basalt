@@ -1,7 +1,7 @@
 {
-  "name": "magpie-strata-local",
-  "version": "0.1.0",
-  "description": "Strata 本地模型（Qwen3.8-Flash-Next）的 Magpie 插件：自动启停本地服务，并把 Chat / Messages / Responses 三个座位注册成供应商 strata",
+  "name": "magpie-basalt",
+  "version": "0.2.0",
+  "description": "任意本地推理引擎（llama.cpp / Basalt 兼容口）的 Magpie 插件：自动发现模型与能力，把 Chat / Messages / Responses 三个座位注册成供应商 basalt",
   "type": "module",
   "main": "./index.mjs",
   "exports": {
@@ -14,55 +14,57 @@
     "README.md",
     "assets"
   ],
+  "scripts": {
+    "test": "node --test test/",
+    "live": "node scripts/live.mjs"
+  },
   "keywords": [
     "magpie",
     "magpie-plugin",
     "opencode-plugin",
-    "strata",
+    "basalt",
+    "llama.cpp",
     "local-llm"
   ],
   "license": "MIT",
   "author": "ColoristSansi",
+  "contributors": [
+    "yegetables"
+  ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/ColoristSansi/magpie-strata-local.git"
+    "url": "git+https://github.com/yegetables/magpie-basalt.git"
   },
-  "homepage": "https://github.com/ColoristSansi/magpie-strata-local#readme",
+  "homepage": "https://github.com/yegetables/magpie-basalt#readme",
   "bugs": {
-    "url": "https://github.com/ColoristSansi/magpie-strata-local/issues"
+    "url": "https://github.com/yegetables/magpie-basalt/issues"
   },
   "engines": {
     "node": ">=20"
   },
   "magpie": {
-    "name": "Strata 本地模型",
+    "name": "本地模型",
     "icon": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='1' y='1' width='30' height='30' rx='8' fill='%230f172a'/%3E%3Cpath d='M8 22.5 16 8l8 14.5' stroke='%2338bdf8' stroke-width='2.2' fill='none' stroke-linejoin='round'/%3E%3Cpath d='M11.5 18.5h9' stroke='%2322d3ee' stroke-width='2.2' stroke-linecap='round'/%3E%3Ccircle cx='16' cy='8' r='2.2' fill='%2334d399'/%3E%3C/svg%3E",
-    "maxConcurrency": 2,
+    "maxConcurrency": 1,
     "options": {
-      "autoStart": true,
-      "idleStopMinutes": 30,
-      "port": 18777,
-      "model": "q2_0",
-      "context": "256k",
-      "vision": "on",
-      "tune": "skip",
-      "access": "local",
-      "apiModelId": "strata",
+      "baseUrl": "http://127.0.0.1:8080",
+      "apiKey": "",
+      "outputTokens": 16384,
+      "contextTokens": 262144,
       "seats": {
         "chat": true,
         "messages": true,
         "responses": true
       },
-      "requestWaitMs": 25000,
-      "startTimeoutMs": 300000,
-      "stopTimeoutMs": 90000,
-      "maxConcurrency": 2,
-      "discover": true,
-      "portCandidates": [
-        18777,
-        8080
+      "reasoningLevels": [
+        "none",
+        "low",
+        "medium",
+        "high",
+        "max"
       ],
-      "scanDepth": 4
+      "refreshSeconds": 60,
+      "modelFilter": ""
     }
   }
 }
