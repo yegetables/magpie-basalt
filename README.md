@@ -40,7 +40,8 @@ GUI 里也可以：设置 › Plugins › 本地模型 › 填 baseUrl（写进 
   "reasoningLevels": ["none", "low", "medium", "high", "max"],
   "refreshSeconds": 60,               // 模型清单缓存时长；0 = 每次列模型都问引擎
   "modelFilter": "",                  // 逗号分隔的子串白名单，空 = 全部
-  "maxConcurrency": 0                 // 0 = 自动（用引擎报的槽位）；正数 = 钉死
+  "maxConcurrency": 0,                // 0 = 自动（用引擎报的槽位）；正数 = 钉死
+  "nameStyle": "engine"               // engine = 显示名就是引擎 alias；seat = <alias> · Chat（本地 NVFP4）
 }
 ```
 
@@ -63,9 +64,34 @@ GUI 里也可以：设置 › Plugins › 本地模型 › 填 baseUrl（写进 
 （实测只有 chat 座位被污染成 `0.00000006 / 0.00000036`，另两个座位因为带后缀躲过了）。
 三个座位一视同仁带后缀之后，`magpie model price basalt/<modelId>__chat` 回报的就是 `$0/$0`，不再需要手工 `magpie model price` 压价。
 
-显示名是 `${modelId} · Chat（本地 NVFP4）` 这样：`modelId` 永远是引擎报的真值，
-括号里的量化/kv 来自 `/metrics`（拿不到就只写「本地」）。
+显示名默认就是引擎报的 alias，原样复用、零修饰：三个座位都叫 `qwen4-35b-a3b`，靠 key 的后缀区分。
+要改显示名，改引擎那边的 alias（见下一节），插件自动跟随。
 座位开不开由 `/v1/status` 的 `dialects` 决定（引擎不说就三个全开），再与 `options.seats` 求交。
+
+## 显示名从哪来
+
+Basalt 的配置里只有一个名字字段 `alias`（官方文档：`alias | model entry | string | name in the file | The model name the API reports.`），
+引擎侧没有独立的「显示名」——**显示名就是 `alias`**。链条是：
+
+```
+Basalt 的 alias（basalt_*.json 里的 models[0].alias，由 Studio 预设写入）
+  → /v1/models 的 id
+  → /props 的 model_alias
+  → /health 的 model
+  → 插件原样用作 name，不做任何改写
+```
+
+所以：**要改显示名，就改引擎那边的 alias（Studio 预设 / 配置文件），插件会自动跟随**。
+插件里没有 `displayName` 之类的填写项，也不会自己拼量化、座位、括号。
+
+`options.nameStyle` 只影响显示，不影响请求：
+
+| 值 | `name` 长什么样 | 说明 |
+|---|---|---|
+| `"engine"`（默认） | `qwen4-35b-a3b` | 引擎 alias 原样，零修饰；三个座位同名 |
+| `"seat"` | `qwen4-35b-a3b · Chat（本地 NVFP4）` | 旧行为，给「三个座位同名看着难受」的人用；括号里的量化来自 `/metrics`，拿不到就只写「本地」 |
+
+非法值（拼错、非字符串）一律回落 `"engine"`。发给引擎的 `model` 字段永远是 `<modelId>`，两种风格都一样。
 
 ## 元数据怎么来的
 
@@ -74,7 +100,7 @@ GUI 里也可以：设置 › Plugins › 本地模型 › 填 baseUrl（写进 
 | `limit.context` | `/props` `default_generation_settings.n_ctx` → `/v1/status` `context.native` → `/health` `max_context` → `/v1/models` `meta.n_ctx` → `/metrics` `engine.max_context` → `options.contextTokens` |
 | `limit.output` | `/props` `params.n_predict`（`-1` = 不限，用 `options.outputTokens`） |
 | 并发上限 | `/v1/status` `concurrency.serving` → `/metrics` `engine.batch_slots` → `/props` `total_slots` → `options.maxConcurrency` → `1` |
-| 显示名括号 | `/metrics` `engine.quant`（+ `engine.kv`，与 quant 不同名时才并上）→ 拿不到就是「本地」 |
+| 显示名 | `/v1/models` 的 `id`（= 引擎 alias）原样；`options.nameStyle` 只管要不要拼座位/量化 |
 | `image` | `/props` `modalities.vision` → `/health` `images` → `/v1/models` `architecture.input_modalities` |
 | `video` | 只有 `/props` `modalities.video === true` 才加，其它口没有这项 |
 | `tool_call` | `/props` `chat_template_caps.supports_tool_calls`（拿不到按 true） |
@@ -104,7 +130,7 @@ magpie 的模型条目只有 `limit` / `modalities` / `reasoning` / `tool_call` 
 | `logit_bias` | `/metrics` `engine.logit_bias`（= 词表大小，报得出来就说明引擎收 `logit_bias`） | 写进日志；不映射字段 |
 | `spec` / `mtp_max` | `/metrics` `engine.spec`、`engine.mtp_max` | 投机解码窗口，写进日志 |
 | `elastic_kv_ceiling` | `/metrics` `engine.elastic_kv_ceiling` | 写进日志（与 `context.native` 区分：这是 KV 的弹性上限） |
-| `quant` / `kv` | `/metrics` `engine.quant`、`engine.kv` | 唯一进了模型条目的：写进显示名括号 |
+| `quant` / `kv` | `/metrics` `engine.quant`、`engine.kv` | 写进日志与上表；默认不进显示名（`nameStyle: "seat"` 时才进括号） |
 | `api_key: false` | `/health` `api_key` | 不声明；插件对免密钥引擎本来就不发认证头 |
 | `engine.batch_slots` | `/metrics` `engine.batch_slots` | 并发的第二兜底（见上表） |
 

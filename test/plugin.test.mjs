@@ -81,8 +81,9 @@ test("真引擎 fixtures：三个座位、元数据全部来自引擎", async ()
     assert.deepEqual(Object.keys(models).sort(), [CHAT, MESSAGES, RESPONSES].sort())
 
     const chat = models[CHAT]
-    // 显示名带引擎报的量化（/metrics engine.quant）
-    assert.equal(chat.name, "qwen4-35b-a3b · Chat（本地 NVFP4）")
+    // 显示名就是引擎报的 alias，原样复用，不加后缀/括号/量化
+    assert.equal(chat.name, MODEL)
+    assert.equal(chat.name, chat.api.id)
     // 发给引擎的 model 字段永远不带座位后缀
     assert.equal(chat.api.id, "qwen4-35b-a3b")
     assert.equal(chat.api.npm, "@ai-sdk/openai-compatible")
@@ -106,12 +107,12 @@ test("真引擎 fixtures：三个座位、元数据全部来自引擎", async ()
 
     const messages = models[MESSAGES]
     assert.equal(messages.api.npm, "@ai-sdk/anthropic")
-    assert.equal(messages.name, "qwen4-35b-a3b · Messages（本地 NVFP4）")
-    assert.equal(messages.api.id, "qwen4-35b-a3b")
+    assert.equal(messages.name, MODEL)
+    assert.equal(messages.api.id, MODEL)
     const responses = models[RESPONSES]
     assert.equal(responses.api.npm, "@ai-sdk/openai")
-    assert.equal(responses.name, "qwen4-35b-a3b · Responses（本地 NVFP4）")
-    assert.equal(responses.api.id, "qwen4-35b-a3b")
+    assert.equal(responses.name, MODEL)
+    assert.equal(responses.api.id, MODEL)
   } finally {
     await engine.close()
   }
@@ -125,8 +126,9 @@ test("三个座位都带后缀，不会被 magpie 的云端目录按模型名匹
       assert.match(key, /__(chat|messages|responses)$/, `${key} 必须带座位后缀`)
       assert.equal(model.id, key)
       assert.ok(!model.api.id.includes("__"), `发给引擎的 api.id 不能带后缀：${model.api.id}`)
-      // 后缀不是模型名的一部分：显示名里只出现引擎报的真名
-      assert.ok(model.name.startsWith(`${model.api.id} · `), model.name)
+      // 后缀不是模型名的一部分：显示名就是引擎 alias，三个座位完全同名
+      assert.equal(model.name, model.api.id)
+      assert.ok(!model.name.includes("__"), `显示名不能带座位后缀：${model.name}`)
     }
   } finally {
     await engine.close()
@@ -202,8 +204,8 @@ test("五个口都 404 时仍按 /v1/models 的 architecture 出模型", async (
     assert.deepEqual(chat.modalities.input, ["text", "image"])
     assert.ok(!chat.modalities.input.includes("video"))
     assert.equal(chat.limit.output, 16384)
-    // 没有 /metrics 就没有量化信息，括号退回（本地）
-    assert.equal(chat.name, "qwen4-35b-a3b · Chat（本地）")
+    // 没有 /metrics 也照样是引擎 alias，量化本来就不进显示名
+    assert.equal(chat.name, MODEL)
   } finally {
     await engine.close()
   }
@@ -465,8 +467,8 @@ test("多模型：/v1/status 只描述当前加载的模型，不套到别的模
     assert.equal(models[CHAT].limit.context, 262144)
     assert.equal(models[keyOf("llama-small", "chat")].limit.context, 8192, "不能继承已加载模型的上下文")
     assert.deepEqual(models[keyOf("llama-small", "chat")].modalities.input, ["text"], "也不能继承视觉能力")
-    // 量化同理：只有引擎说「当前加载的是它」时才写进显示名
-    assert.equal(models[keyOf("llama-small", "chat")].name, "llama-small · Chat（本地）")
+    // 显示名同理：只写引擎 alias，不继承别的模型的量化
+    assert.equal(models[keyOf("llama-small", "chat")].name, "llama-small")
   } finally {
     await engine.close()
   }
@@ -501,7 +503,7 @@ test("refresh:true 绕过 TTL，refreshSeconds 内也重新问引擎", async () 
   }
 })
 
-test("/metrics：batch_slots 是并发的第二兜底，quant 进显示名，其余能力进 app.log", async () => {
+test("/metrics：batch_slots 是并发的第二兜底，quant 只进日志，其余能力进 app.log", async () => {
   const logs = []
   const client = {
     app: {
@@ -516,6 +518,9 @@ test("/metrics：batch_slots 是并发的第二兜底，quant 进显示名，其
     const hooks = plugin({ baseUrl: engine.base }, { client })
     const models = await hooks.provider.models({ id: "basalt" }, {})
     assert.equal(Object.keys(models).length, 3)
+    // quant/kv 探测到了，但默认不进显示名
+    assert.equal(models[CHAT].name, MODEL)
+    assert.ok(!models[CHAT].name.includes("NVFP4"))
     // 并发：fixture 的 /v1/status 说 serving=1，/metrics 说 batch_slots=1
     assert.equal(hooks.auth.maxConcurrency, 1)
 
@@ -624,7 +629,7 @@ test("/metrics 404 或不是 JSON 时静默跳过，不影响其它口", async (
       const chat = models[CHAT]
       assert.ok(chat, `${shape.name}：模型照出`)
       assert.equal(chat.limit.context, 262144, `${shape.name}：context 仍来自 status`)
-      assert.equal(chat.name, "qwen4-35b-a3b · Chat（本地）", `${shape.name}：没有量化就退回（本地）`)
+      assert.equal(chat.name, MODEL, `${shape.name}：显示名就是引擎 alias`)
       assert.equal(logs.filter((entry) => /logit_bias/.test(entry.message)).length, 0, `${shape.name}：不记空能力`)
     } finally {
       await engine.close()
@@ -651,4 +656,54 @@ test("resolveOptions：options 与默认值合并，非法值回落", () => {
   assert.equal(options.refreshSeconds, 60)
   assert.deepEqual(options.seats, { chat: true, messages: false, responses: true })
   assert.equal(options.apiKey, "")
+  // 没写 nameStyle 时默认复用引擎 alias
+  assert.equal(options.nameStyle, "engine")
+})
+
+test("显示名默认复用引擎 alias：三个座位同名，不加后缀/括号/量化", async () => {
+  const engine = await fakeEngine(realRoutes())
+  try {
+    // 不传 nameStyle / 显式 engine / 大小写与空白变体，都必须是引擎 alias 原样
+    for (const nameStyle of [undefined, "engine", "ENGINE", " engine "]) {
+      const models = await plugin({ baseUrl: engine.base, nameStyle }).provider.models({ id: "basalt" }, {})
+      for (const seat of ["chat", "messages", "responses"]) {
+        const model = models[keyOf(MODEL, seat)]
+        assert.equal(model.name, MODEL, `nameStyle=${String(nameStyle)} seat=${seat}`)
+        assert.equal(model.name, model.api.id, "显示名与发给引擎的 model 字段同一个值")
+        assert.ok(!/·|（|）|NVFP4|本地/.test(model.name), `显示名不能有修饰：${model.name}`)
+      }
+    }
+  } finally {
+    await engine.close()
+  }
+})
+
+test('nameStyle="seat"：恢复 <alias> · Chat（本地 NVFP4）', async () => {
+  const engine = await fakeEngine(realRoutes())
+  try {
+    const models = await plugin({ baseUrl: engine.base, nameStyle: "seat" }).provider.models({ id: "basalt" }, {})
+    assert.equal(models[CHAT].name, `${MODEL} · Chat（本地 NVFP4）`)
+    assert.equal(models[MESSAGES].name, `${MODEL} · Messages（本地 NVFP4）`)
+    assert.equal(models[RESPONSES].name, `${MODEL} · Responses（本地 NVFP4）`)
+    // 座位后缀仍然只在 key 上，不进显示名
+    assert.ok(!models[CHAT].name.includes("__"))
+  } finally {
+    await engine.close()
+  }
+})
+
+test("nameStyle 传垃圾值：一律回落 engine", async () => {
+  for (const bad of ["", "display", "seats", 42, null, true, {}, ["seat"]]) {
+    assert.equal(resolveOptions({ magpie: { option: noop } }, { nameStyle: bad }).nameStyle, "engine", String(bad))
+  }
+  // 走完整钩子也确认一遍：垃圾值不会意外拼出座位名
+  const engine = await fakeEngine(realRoutes())
+  try {
+    for (const bad of ["display", 42, null, {}]) {
+      const models = await plugin({ baseUrl: engine.base, nameStyle: bad }).provider.models({ id: "basalt" }, {})
+      assert.equal(models[CHAT].name, MODEL, `nameStyle=${JSON.stringify(bad)}`)
+    }
+  } finally {
+    await engine.close()
+  }
 })
