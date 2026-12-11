@@ -14,7 +14,7 @@ import { discover, sourcePath, SOURCES, SOURCE_ORDER } from "../lib/engine/index
 import { CONTEXT_TIE_ORDER, mergeFacts, pickContext, sameModel } from "../lib/engine/facts.mjs"
 import { WHITELIST, parseLabels, parsePrometheus, source as metricsSource } from "../lib/engine/sources/metrics.mjs"
 import { source as openaiSource } from "../lib/engine/sources/openai.mjs"
-import { buildSeatModels } from "../lib/models.mjs"
+import { buildSeatModels, reasoningLevelsOf } from "../lib/models.mjs"
 import { resolveOptions } from "../lib/options.mjs"
 
 const fixture = (name) =>
@@ -398,7 +398,65 @@ test("output = min(n_predict, options.outputTokens, context)：outputTokens 也�
   assert.match(model._provenance.outputCapped, /≤outputTokens:4096/)
 })
 
-// —— reasoning：只跟引擎的声明走（档位枚举是 commit 2 的事）——
+// —— reasoning：先读引擎的枚举 ——
+
+test("reasoning_effort_levels 存在时 variants 恰好是引擎列的那几个", async () => {
+  const discovery = await probe({
+    ...realRoutes(),
+    "/props": {
+      body: {
+        ...fixture("props"),
+        chat_template_caps: {
+          ...fixture("props").chat_template_caps,
+          reasoning_effort_levels: ["low", "high"],
+        },
+      },
+    },
+  })
+  assert.deepEqual(discovery.models[0].reasoningLevels, ["low", "high"])
+  assert.deepEqual(discovery.models[0]._provenance.reasoningLevels, "llamacpp-props")
+  const models = seatsOf(discovery)
+  assert.deepEqual(Object.keys(models[`${MODEL}__chat`].variants), ["low", "high"])
+  assert.equal(models[`${MODEL}__chat`].reasoning, true)
+})
+
+test("reasoning_effort_rejected 里的档位被剔除", async () => {
+  const discovery = await probe({
+    ...realRoutes(),
+    "/props": {
+      body: {
+        ...fixture("props"),
+        chat_template_caps: {
+          ...fixture("props").chat_template_caps,
+          reasoning_effort_levels: ["none", "low", "high", "ultra"],
+          reasoning_effort_rejected: ["ultra"],
+        },
+      },
+    },
+  })
+  const { levels, from } = reasoningLevelsOf(discovery.models[0], resolveOptions({}, {}))
+  assert.equal(from, "props")
+  assert.deepEqual(levels, ["none", "low", "high"])
+  const models = seatsOf(discovery)
+  assert.deepEqual(Object.keys(models[`${MODEL}__chat`].variants), ["none", "low", "high"])
+})
+
+test("引擎只声明 supports_reasoning_effort、没给枚举 → 用 options 的五档（Basalt 0.7.2 现状）", async () => {
+  const discovery = await probe(realRoutes())
+  const model = discovery.models[0]
+  assert.equal(model.reasoning, true)
+  assert.equal(model.reasoningLevels, undefined, "Basalt 0.7.2 的 /props 没有 reasoning_effort_levels")
+  const { levels, from } = reasoningLevelsOf(model, resolveOptions({}, {}))
+  assert.equal(from, "options")
+  assert.deepEqual(levels, ["none", "low", "medium", "high", "max"])
+  assert.deepEqual(Object.keys(seatsOf(discovery)[`${MODEL}__chat`].variants), [
+    "none",
+    "low",
+    "medium",
+    "high",
+    "max",
+  ])
+})
 
 test("引擎既不声明 supports_reasoning_effort 也不给枚举 → 不给 variants、reasoning=false", async () => {
   const discovery = await probe({
@@ -411,6 +469,7 @@ test("引擎既不声明 supports_reasoning_effort 也不给枚举 → 不给 va
     },
   })
   assert.equal(discovery.models[0].reasoning, false)
+  assert.equal(discovery.models[0].reasoningLevels, undefined)
   const models = seatsOf(discovery)
   assert.deepEqual(models[`${MODEL}__chat`].variants, {})
   assert.equal(models[`${MODEL}__chat`].reasoning, false)

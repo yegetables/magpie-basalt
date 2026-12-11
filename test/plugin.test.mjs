@@ -701,19 +701,21 @@ test("/metrics：batch_slots 是并发的第二兜底，quant 只进日志，其
     // 并发：fixture 的 /v1/status 说 serving=1，/metrics 说 batch_slots=1
     assert.equal(hooks.auth.maxConcurrency, 1)
 
-    const engineLine = logs.find((entry) => /logit_bias/.test(entry.message))
-    assert.ok(engineLine, "引擎能力要写一条 app.log")
+    const engineLine = logs.find((entry) => /[:：]quant=NVFP4/.test(entry.message))
+    assert.ok(engineLine, `引擎运行态要写一条 app.log：${JSON.stringify(logs)}`)
     assert.equal(engineLine.service, "basalt")
     assert.equal(engineLine.level, "info")
-    // 词表大小 = 支持 logit_bias；投机窗口 spec / mtp_max；elastic_kv_ceiling
-    assert.match(engineLine.message, /logit_bias=248320（词表大小，支持 logit_bias）/)
-    assert.match(engineLine.message, /spec=8 mtp_max=8（投机解码窗口）/)
-    assert.match(engineLine.message, /elastic_kv_ceiling=262144/)
-    assert.match(engineLine.message, /quant=NVFP4 kv=nvfp4/)
+    // v11 格式：引擎 <版本>：quant=… kv=… vocab=… spec=… mtp=… kv上限=… 槽位=… 专家=x/y
+    assert.match(engineLine.message, /^引擎 0\.7\.2：/)
+    assert.match(
+      engineLine.message,
+      /quant=NVFP4 kv=nvfp4 vocab=248320 spec=8 mtp=8 kv上限=262144 槽位=1 专家=5682\/10240/,
+    )
+    assert.match(engineLine.message, /vram空闲=864MiB/)
 
     // 同一份能力只记一条，不随每次列模型刷屏
     await hooks.provider.models({ id: "basalt" }, { refresh: true })
-    assert.equal(logs.filter((entry) => /logit_bias/.test(entry.message)).length, 1)
+    assert.equal(logs.filter((entry) => /[:：]quant=NVFP4/.test(entry.message)).length, 1)
   } finally {
     await engine.close()
   }
@@ -808,7 +810,7 @@ test("/metrics 404 或不是 JSON 时静默跳过，不影响其它口", async (
       assert.equal(chat.limit.context, 262144, `${shape.name}：context 仍来自 status`)
       assert.equal(chat.name, MODEL, `${shape.name}：显示名就是引擎 alias`)
       assert.equal(
-        logs.filter((entry) => /logit_bias/.test(entry.message)).length,
+        logs.filter((entry) => /[:：]quant=/.test(entry.message)).length,
         0,
         `${shape.name}：不记空能力`,
       )
@@ -1449,6 +1451,83 @@ test("provenance 日志：context=…(来源 …) output=…(默认) quant=…(�
   } finally {
     console.log = original
     await engine.close()
+  }
+})
+
+test("三行日志：引擎方言 / 结构化输出 / 引擎运行态，都能看到", async () => {
+  const lines = []
+  const original = console.log
+  console.log = (...args) => lines.push(args.join(" "))
+  const engine = await fakeEngine(realRoutes())
+  try {
+    await plugin({ baseUrl: engine.base }).provider.models({ id: "basalt" }, {})
+    const dialect = lines.find((line) => line.includes("引擎方言："))
+    assert.ok(dialect, `要有一行方言日志：${JSON.stringify(lines)}`)
+    assert.match(
+      dialect,
+      /引擎方言：\/v1\/chat\/completions \/v1\/messages \/v1\/responses → 本次注册 chat/,
+    )
+    const structured = lines.find((line) => line.includes("结构化输出："))
+    assert.ok(structured, "要有一行结构化输出日志")
+    assert.match(structured, /结构化输出：json_object \/ json_schema（引擎侧约束解码）/)
+    const runtime = lines.find((line) => /引擎 0\.7\.2：/.test(line))
+    assert.ok(runtime, "要有一行引擎运行态日志")
+    assert.match(runtime, /quant=NVFP4 kv=nvfp4 vocab=248320 spec=8 mtp=8 kv上限=262144 槽位=1 专家=5682\/10240/)
+
+    // B2：结构化输出没有模型字段，进日志 + _provenance
+    const models = await plugin({ baseUrl: engine.base }).provider.models({ id: "basalt" }, {})
+    assert.deepEqual(models[CHAT]._provenance.structuredOutput, {
+      formats: ["json_object", "json_schema"],
+      constrainedDecoding: true,
+      from: "basalt-status",
+    })
+  } finally {
+    console.log = original
+    await engine.close()
+  }
+})
+
+test("推理档位日志：/props 报了枚举就说枚举，没报就说用了 options", async () => {
+  const lines = []
+  const original = console.log
+  console.log = (...args) => lines.push(args.join(" "))
+  try {
+    // Basalt 0.7.2 现状：只报 supports_reasoning_effort=true，没有 levels
+    const current = await fakeEngine(realRoutes())
+    try {
+      await plugin({ baseUrl: current.base }).provider.models({ id: "basalt" }, {})
+      const line = lines.find((entry) => entry.includes("推理档位："))
+      assert.ok(line, `要有一行档位日志：${JSON.stringify(lines)}`)
+      assert.match(line, /引擎只声明 supports_reasoning_effort、没给枚举，按 options\.reasoningLevels = none\/low\/medium\/high\/max/)
+    } finally {
+      await current.close()
+    }
+
+    // 未来的 llama.cpp：/props 自己列了枚举
+    lines.length = 0
+    const future = await fakeEngine({
+      ...realRoutes(),
+      "/props": {
+        body: {
+          ...fixture("props"),
+          chat_template_caps: {
+            ...fixture("props").chat_template_caps,
+            reasoning_effort_levels: ["none", "low", "high", "ultra"],
+            reasoning_effort_rejected: ["ultra"],
+          },
+        },
+      },
+    })
+    try {
+      const models = await plugin({ baseUrl: future.base }).provider.models({ id: "basalt" }, {})
+      assert.deepEqual(Object.keys(models[CHAT].variants), ["none", "low", "high"])
+      const line = lines.find((entry) => entry.includes("推理档位："))
+      assert.match(line, /reasoning_effort_levels = none\/low\/high（已剔掉 rejected：ultra）/)
+    } finally {
+      await future.close()
+    }
+  } finally {
+    console.log = original
   }
 })
 

@@ -69,7 +69,7 @@ GUI 里也可以：设置 › Plugins › 本地模型 › 点「登录」，按
   "protocol": "chat",                 // chat | responses | messages：这个模型用哪一种协议（决定 npm 与路径）
   "alsoExpose": [],                   // 额外同时暴露的协议，例如 ["responses"]；空 = 只暴露主协议
   "seats": { "chat": true, "messages": false, "responses": false }, // 已弃用，映射到 protocol / alsoExpose
-  "reasoningLevels": ["none", "low", "medium", "high", "max"],
+  "reasoningLevels": ["none", "low", "medium", "high", "max"], // 只在引擎没给 reasoning_effort_levels 时用它
   "tag": true,                        // 模型条目上的 tag（<quant> · <ctxK>）：false = 完全不输出
   "modelFilter": "",                  // 逗号分隔的子串白名单，空 = 全部
   "exclude": [],                      // 按 id 子串排除的黑名单，空 = 不排除
@@ -334,7 +334,7 @@ tag = `${quant} · ${ctxK}`      // 例：NVFP4 · 256K
 | `image` | `/props` `modalities.vision` → `/health` `images` → `/v1/models` `architecture.input_modalities` |
 | `video` | 只有 `/props` `modalities.video === true` 才加，其它口没有这项 |
 | `tool_call` | `/props` `chat_template_caps.supports_tool_calls`（拿不到按 true） |
-| `reasoning` + `variants` | `/props` `chat_template_caps.supports_reasoning_effort`（拿不到按 false，`variants` 随之为空） |
+| `reasoning` + `variants` | `/props` `chat_template_caps`：先看 `reasoning_effort_levels`（引擎自己列的枚举，从低到高，剔掉 `reasoning_effort_rejected` 里会 400 的）；只声明 `supports_reasoning_effort: true` 没给枚举 → 用 `options.reasoningLevels`；连声明都没有 → 不给档位、`reasoning: false` |
 | `cost` / `free` | 固定全 0 / `true` |
 
 ### 上下文为什么取最小值
@@ -359,35 +359,78 @@ tag = `${quant} · ${ctxK}`      // 例：NVFP4 · 256K
 `/metrics` 是纯补充口：404、两种形状都不是（既不是 JSON 也没有白名单 gauge）、或 JSON 里没有 `engine` 块，
 都**静默跳过**，不写进降级日志，也不影响其它口。
 
+## 三行日志：方言 / 结构化输出 / 引擎运行态
+
+发现模型时会往日志写三行（`magpie log -n` 可见；`console.log` 里带 `[basalt]` 前缀）。
+每行都能回答「这条信息来自哪个口」：
+
+```
+[basalt] 引擎方言：/v1/chat/completions /v1/messages /v1/responses → 本次注册 chat
+[basalt] 结构化输出：json_object / json_schema（引擎侧约束解码）
+[basalt] 引擎 0.7.2：quant=NVFP4 kv=nvfp4 vocab=248320 spec=8 mtp=8 kv上限=262144 槽位=1 专家=5682/10240 vram空闲=864MiB
+```
+
+| 行 | 数据来源 | 含义 |
+|---|---|---|
+| 引擎方言 | `/v1/status` `dialects`，与 `protocol` / `alsoExpose` 求交 | 引擎支持哪几种协议，这次实际注册了哪一种 |
+| 结构化输出 | `/v1/status` `structured_output.formats` + `constrained_decoding` | 引擎侧支持约束解码（magpie 模型形状里没这个字段，只进日志） |
+| 引擎运行态 | `/metrics` `engine.*` | `vocab` = 词表大小（报得出来就说明引擎收 `logit_bias` 参数）；`spec` / `mtp` = 投机解码窗口；`kv上限` = `elastic_kv_ceiling`；`槽位` = `batch_slots`；`专家` = `expert_slots/expert_total`；`vram空闲` = `vram_free_mib` |
+
+同一份能力只记一次（不随每次列模型刷屏）。`/metrics` 不存在或没有 `engine` 块时，这一行不出现。
+
 ## 引擎有、magpie 模型形状里没字段的能力
 
 magpie 的模型条目只有 `limit` / `modalities` / `reasoning` / `tool_call` / `cost` 这些槽位，
 下面这些能力引擎报得出来、但模型形状里没地方放。插件不往条目里塞自定义键（那是噪声），
-而是在发现模型时往 `app.log` 写**一条**汇总（`magpie log -n` 可见，`plugin [info]: [basalt] 引擎 …`），
-其余信息留在这张表里备查：
+而是把汇总写进上面那三行日志，其余信息留在这张表里备查：
 
 | 能力 | 来源口 | 插件怎么处理 |
 |---|---|---|
-| `structured_output.formats` | `/v1/status` `structured_output.formats` + `constrained_decoding` | 写进日志（「结构化输出：json_object/json_schema（引擎侧约束解码）」），不映射字段 |
+| `structured_output.formats` | `/v1/status` `structured_output.formats` + `constrained_decoding` | 写进日志（「结构化输出：json_object / json_schema（引擎侧约束解码）」）与每个条目的 `_provenance.structuredOutput`；不映射字段 |
 | `supports_parallel_tool_calls` | `/props` `chat_template_caps` | 只用 `supports_tool_calls` 决定 `tool_call`；并行调用不做声明 |
 | `supports_system_role` | `/props` `chat_template_caps` | 不声明（magpie 模型形状无此字段），照常把 system 消息发给引擎 |
 | `supports_preserve_reasoning` | `/props` `chat_template_caps` | 不声明；跨轮保留思考由引擎自己决定 |
 | `basalt.capabilities` | `/props` `basalt.capabilities`（如 `answer_now`/`logprobs`/`documents`） | 不声明，只当作引擎自述 |
-| `logit_bias` | `/metrics` `engine.logit_bias`（= 词表大小，报得出来就说明引擎收 `logit_bias`） | 写进日志；不映射字段 |
-| `spec` / `mtp_max` | `/metrics` `engine.spec`、`engine.mtp_max` | 投机解码窗口，写进日志 |
-| `elastic_kv_ceiling` | `/metrics` `engine.elastic_kv_ceiling` | 写进日志（与 `context.native` 区分：这是 KV 的弹性上限） |
+| `logit_bias` | `/metrics` `engine.logit_bias`（= 词表大小） | 日志里的 `vocab=`；不映射字段 |
+| `spec` / `mtp_max` | `/metrics` `engine.spec`、`engine.mtp_max` | 日志里的 `spec=` / `mtp=`（投机解码窗口） |
+| `elastic_kv_ceiling` | `/metrics` `engine.elastic_kv_ceiling` | 日志里的 `kv上限=`（与 `context.native` 区分：这是 KV 的弹性上限） |
+| `vram_free_mib` | `/metrics` `engine.vram_free_mib` | 日志里的 `vram空闲=` |
 | `quant` / `kv` | `/metrics` `engine.quant`、`engine.kv` | `quant` 进模型的 `tag`（`<quant> · <ctxK>`）；`kv` 只写日志。两者都不进显示名（`nameStyle: "seat"` 时才另拼括号） |
 | `api_key: false` | `/health` `api_key` | 不声明；插件对免密钥引擎本来就不发认证头 |
-| `engine.batch_slots` | `/metrics` `engine.batch_slots` | 并发的第二兜底（见上表） |
+| `engine.batch_slots` | `/metrics` `engine.batch_slots` | 并发的第二兜底（见上表），也是日志里的 `槽位=` |
 
-日志里那一条长这样（Basalt 0.7.2 + Qwen4-35B-A3B NVFP4 实测）：
+Prometheus 文本形状的 `/metrics` 没有统一序列名，所以描述性字段**只认 label**：
+引擎自己在 label 里写了 `quant` / `kv` / `expert_slots` / `expert_total` / `batch_slots` / `version`
+就取，没写就没有（不编一个 `NVFP4` 出来）。白名单 gauge（`llamacpp:kv_cache_usage_ratio`、
+`vllm:num_requests_running` 等）单独进日志。
+
+## 加载态：未加载的模型也照列
+
+`/v1/models` 的 `status.value`（或 `asleep`）与 `/health` 的 `loaded` 合起来判断 `loaded`。
+
+**未加载的模型仍然列出**（不用 `status: "deprecated"` 藏起来）：基座用户可能故意留着一个没加载的模型条目，
+藏掉会让「我刚装的模型怎么不见了」变成一次排查。代价是界面上看不出它没加载，所以插件会写一条日志：
+`模型 <id> 在引擎里未加载（loaded=false），仍然列出`。
+
+## 推理档位（reasoning）：读引擎的枚举
+
+档位的来源按优先级：
+
+1. `/props` 的 `chat_template_caps.reasoning_effort_levels`——llama.cpp README 原文：这些是模板**能渲染**的
+   `reasoning_effort` 值，从低到高；`reasoning_effort_rejected` 是会让引擎 400 的那几个，会被剔掉。
+2. 只有 `supports_reasoning_effort: true`、没给枚举 → 用 `options.reasoningLevels`（默认
+   `none/low/medium/high/max`）。**Basalt 0.7.2 就在这一档**：实测它的 `/props` 只报
+   `supports_reasoning_effort: true`，没有 `reasoning_effort_levels`。
+3. 连声明都没有 → 不给 `variants`、`reasoning: false`，日志写「引擎未声明 reasoning_effort」。
+
+日志会说明这次用的是哪一档：
 
 ```
-[basalt] 引擎 0.7.2 能力：quant=NVFP4 kv=nvfp4 logit_bias=248320（词表大小，支持 logit_bias）
-         spec=8 mtp_max=8（投机解码窗口） elastic_kv_ceiling=262144 batch_slots=1 expert_slots=5682/10240
+[basalt] 推理档位：引擎只声明 supports_reasoning_effort、没给枚举，按 options.reasoningLevels = none/low/medium/high/max
+[basalt] 推理档位：/props 的 reasoning_effort_levels = none/low/high（已剔掉 rejected：ultra）   ← 未来 llama.cpp 的情形
 ```
 
-## 推理档位（reasoning）实测对照
+### 档位实测对照（Basalt 0.7.2）
 
 插件对外声明 `none/low/medium/high/max`（`options.reasoningLevels`）。magpie 会额外认 `ultra`
 （部分客户端/视图会把它列出来），并在**交给插件之前**把它归一成 `max`——
