@@ -1,0 +1,10 @@
+# HELP llamacpp:kv_cache_usage_ratio KV cache usage ratio
+# TYPE llamacpp:kv_cache_usage_ratio gauge
+llamacpp:kv_cache_usage_ratio 0.31
+# HELP llamacpp:tokens_predicted_total Number of tokens predicted
+llamacpp:tokens_predicted_total 12345
+llamacpp:requests_processing 2
+vllm:gpu_cache_usage_perc 0.42
+vllm:num_requests_running 3
+process_resident_memory_bytes 1.2345e+09
+some_other_metric{model="qwen4-35b-a3b",foo="bar"} 99

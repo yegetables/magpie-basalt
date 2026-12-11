@@ -1,0 +1,19 @@
+{
+  "models": [
+    {
+      "name": "qwen4:35b",
+      "model": "qwen4:35b",
+      "size": 21000000000,
+      "digest": "sha256:aaa",
+      "details": {
+        "format": "gguf",
+        "family": "qwen",
+        "parameter_size": "35B",
+        "quantization_level": "Q4_K_M"
+      },
+      "expires_at": "2026-12-11T23:00:00.000000000+08:00",
+      "size_vram": 20500000000,
+      "context_length": 32768
+    }
+  ]
+}
