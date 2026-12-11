@@ -304,10 +304,10 @@ test("modelFilter 是逗号分隔的子串白名单", async () => {
   }
 })
 
-test("loader：空 key 不发 Authorization，配了 key 才发", async () => {
+test("loader：key 只认 options.apiKey，登录里的 key 不参与", async () => {
   const engine = await fakeEngine(realRoutes())
   try {
-    const noKey = await plugin({ baseUrl: engine.base }).auth.loader(async () => ({ type: "api", key: "local-no-key" }))
+    const noKey = await plugin({ baseUrl: engine.base }).auth.loader(async () => ({ type: "api", key: "" }))
     assert.equal(noKey.apiKey, undefined)
     assert.equal(noKey.baseURL, `${engine.base}/v1`)
 
@@ -319,11 +319,54 @@ test("loader：空 key 不发 Authorization，配了 key 才发", async () => {
     )
     assert.equal(fromOption.apiKey, "sk-from-options")
 
-    const fromSignIn = await plugin({ baseUrl: engine.base }).auth.loader(async () => ({ type: "api", key: "sk-real" }))
-    assert.equal(fromSignIn.apiKey, "sk-real")
+    // 登录框里填的东西（包括占位值）不会变成请求里的 key。
+    const placeholder = await plugin({ baseUrl: engine.base }).auth.loader(
+      async () => ({ type: "api", key: "local-no-key" }),
+    )
+    assert.equal(placeholder.apiKey, undefined)
   } finally {
     await engine.close()
   }
+})
+
+test("免密钥时 loader.fetch 剥掉 magpie 回填的 Authorization / x-api-key", async () => {
+  const seen = []
+  const engine = await fakeEngine({
+    "/v1/chat/completions": (req) => {
+      seen.push({ authorization: req.headers.authorization, apiKey: req.headers["x-api-key"] })
+      return { body: { ok: true } }
+    },
+  })
+  try {
+    // 模拟 magpie 把登录占位 key 回填进请求头
+    const hooks = plugin({ baseUrl: engine.base })
+    const auth = await hooks.auth.loader(async () => ({ type: "api", key: "local-no-key" }))
+    const headers = { authorization: "Bearer local-no-key", "x-api-key": "local-no-key", "content-type": "application/json" }
+    const response = await auth.fetch(`${auth.baseURL}/chat/completions`, { method: "POST", headers })
+    assert.equal(response.status, 200)
+    assert.deepEqual(seen[0], { authorization: undefined, apiKey: undefined }, "免密钥引擎不该收到认证头")
+
+    // 配了 key 就照常发
+    const keyed = plugin({ baseUrl: engine.base, apiKey: "sk-real" })
+    const keyedAuth = await keyed.auth.loader(async () => undefined)
+    await keyedAuth.fetch(`${keyedAuth.baseURL}/chat/completions`, {
+      method: "POST",
+      headers: { authorization: "Bearer sk-real" },
+    })
+    assert.equal(seen[1].authorization, "Bearer sk-real")
+  } finally {
+    await engine.close()
+  }
+})
+
+test("登录方法给占位 key（magpie 要求必须给），占位值不会发出去", async () => {
+  const hooks = plugin({ baseUrl: "http://127.0.0.1:8080" })
+  const method = hooks.auth.methods[0]
+  assert.equal(method.type, "api")
+  const result = await method.authorize()
+  assert.equal(result.type, "success")
+  assert.equal(typeof result.key, "string")
+  assert.ok(result.key.length > 0, "magpie 的登录要求给出非空 key")
 })
 
 test("loader.fetch：引擎不可达时给可读错误，不抛", async () => {
@@ -360,6 +403,62 @@ test("fetchJson 超时后返回失败对象而不是抛", async () => {
     assert.match(String(result.error), /超时/)
   } finally {
     await new Promise((resolve) => server.close(resolve))
+  }
+})
+
+test("多模型：/v1/status 只描述当前加载的模型，不套到别的模型上", async () => {
+  const rows = fixture("models")
+  const two = {
+    ...rows,
+    data: [
+      ...rows.data,
+      {
+        id: "llama-small",
+        object: "model",
+        status: { value: "idle" },
+        meta: { n_ctx: 8192 },
+        architecture: { input_modalities: ["text"] },
+      },
+    ],
+  }
+  const engine = await fakeEngine({
+    ...realRoutes(),
+    "/v1/models": { body: two },
+  })
+  try {
+    const models = await plugin({ baseUrl: engine.base }).provider.models({ id: "basalt" }, {})
+    // status.model / props.model_alias / health.model 都是 qwen4-35b-a3b
+    assert.equal(models["qwen4-35b-a3b"].limit.context, 262144)
+    assert.equal(models["llama-small"].limit.context, 8192, "不能继承已加载模型的上下文")
+    assert.deepEqual(models["llama-small"].modalities.input, ["text"], "也不能继承视觉能力")
+  } finally {
+    await engine.close()
+  }
+})
+
+test("refresh:true 绕过 TTL，refreshSeconds 内也重新问引擎", async () => {
+  let modelsBody = fixture("models")
+  const engine = await fakeEngine({
+    ...realRoutes(),
+    "/v1/models": () => ({ body: modelsBody }),
+  })
+  try {
+    const hooks = plugin({ baseUrl: engine.base, refreshSeconds: 3600 })
+    const first = await hooks.provider.models({ id: "basalt" }, {})
+    assert.deepEqual(Object.keys(first).sort(), ["qwen4-35b-a3b", "qwen4-35b-a3b__messages", "qwen4-35b-a3b__responses"])
+
+    // 引擎换了模型，TTL 内不刷新时还是旧的
+    modelsBody = {
+      ...fixture("models"),
+      data: [{ ...fixture("models").data[0], id: "new-model" }],
+    }
+    const cached = await hooks.provider.models({ id: "basalt" }, {})
+    assert.ok(cached["qwen4-35b-a3b"], "TTL 内应当命中缓存")
+
+    const refreshed = await hooks.provider.models({ id: "basalt" }, { refresh: true })
+    assert.deepEqual(Object.keys(refreshed).sort(), ["new-model", "new-model__messages", "new-model__responses"])
+  } finally {
+    await engine.close()
   }
 })
 

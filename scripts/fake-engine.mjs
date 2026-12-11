@@ -37,6 +37,12 @@ async function body(req) {
 
 const server = createServer(async (req, res) => {
   const path = String(req.url || "").split("?")[0]
+  if (req.method === "POST" && process.env.FAKE_ENGINE_LOG_HEADERS === "1") {
+    const interesting = ["authorization", "x-api-key", "content-type", "user-agent"]
+      .map((name) => `${name}=${req.headers[name] ?? "-"}`)
+      .join(" ")
+    console.log(`${req.method} ${path} ${interesting}`)
+  }
   const payload = req.method === "POST" ? await body(req) : {}
 
   if (req.method === "GET" && path === "/v1/models") return json(res, 200, fixture("models"))

@@ -18,11 +18,13 @@
 ```sh
 magpie plugin add github:yegetables/magpie-basalt     # 或本地目录：magpie plugin add ./
 magpie plugin options magpie-basalt '{"baseUrl":"http://192.168.6.21:8081"}'
-magpie plugin login basalt                            # 免密钥引擎也要登录一次，key 可留空
+magpie plugin login basalt                            # 免密钥引擎也要登录一次
 ```
 
 `plugin login` 之后供应商才会出现在 `magpie providers` 里（magpie 的行为）。
-CLI 下 `login` 必须敲点东西，随便填个占位（例如 `local-no-key`）即可——插件不会把它当成真 key 发出去。
+magpie 要求登录必须给一个 key，所以 CLI 下随便敲个占位（例如 `local-no-key`）就行——
+插件只认 `options.apiKey`，没有配 key 时会把 magpie 回填进请求头的 `Authorization` / `x-api-key` 全部剥掉，
+引擎收到的就是干净的请求。需要密钥的引擎把 key 写进 `options.apiKey`。
 
 GUI 里也可以：设置 › Plugins › 本地模型 › 填 baseUrl（写进 plugins.json 的 options）。
 
@@ -31,7 +33,7 @@ GUI 里也可以：设置 › Plugins › 本地模型 › 填 baseUrl（写进 
 ```jsonc
 {
   "baseUrl": "http://127.0.0.1:8080", // 必填；带不带 /v1 都行（内部归一化，不会拼成 /v1/v1）
-  "apiKey": "",                       // 空 = 不发 Authorization 头
+  "apiKey": "",                       // 空 = 不发 Authorization（magpie 回填的占位头也会被剥掉）
   "outputTokens": 16384,              // 引擎 n_predict = -1（不限）时用它
   "contextTokens": 262144,            // 引擎一个口都不报上下文时的保守值
   "seats": { "chat": true, "messages": true, "responses": true },
@@ -68,7 +70,7 @@ GUI 里也可以：设置 › Plugins › 本地模型 › 填 baseUrl（写进 
 | `reasoning` + `variants` | `/props` `chat_template_caps.supports_reasoning_effort`（拿不到按 false，`variants` 随之为空） |
 | `cost` / `free` | 固定全 0 / `true` |
 
-`/props` 与 `/health` 描述的是「当前加载的那个模型」：只有当它的别名对得上模型 id（或引擎只报一个模型）时才采用，
+`/props`、`/v1/status`、`/health` 描述的都是「当前加载的那个模型」：只有当它的模型名对得上模型 id（或引擎只报一个模型）时才采用，
 不会把 A 模型的能力安到 B 模型头上。
 
 ## 引擎不可达时
